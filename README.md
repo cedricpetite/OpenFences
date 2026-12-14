@@ -156,7 +156,7 @@ openFences/
 
 ## Licence
 
-[MIT](LICENSE)
+MIT
 
 ---
 
