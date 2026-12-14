@@ -701,6 +701,128 @@ void FenceWindow::BringSelectedToFront() {
     if (SearchActive()) RebuildFilter();
 }
 
+bool FenceWindow::IconVisible(int idx) const {
+    if (idx < 0 || idx >= (int)m_icons.size()) return false;
+    return !SearchActive() ||
+           (idx < (int)m_filterBits.size() && m_filterBits[idx]);
+}
+
+int FenceWindow::NeighborIcon(int from, int dx, int dy) const {
+    if (from < 0 || from >= (int)m_icons.size() || (!dx && !dy)) return -1;
+    IconGrid g = GetIconGrid();
+    int cell = CellOf(m_icons[from]);
+    int fc = cell % g.cols, fr = cell / g.cols;
+    int best = -1;
+    long bestScore = 0x7FFFFFFF;
+    for (int i = 0; i < (int)m_icons.size(); i++) {
+        if (i == from || !IconVisible(i)) continue;
+        int c = CellOf(m_icons[i]);
+        int dc = c % g.cols - fc, dr = c / g.cols - fr;
+        if (dx && dc * dx <= 0) continue;   // must progress in x
+        if (dy && dr * dy <= 0) continue;   // must progress in y
+        // Cross-axis distance dominates: stay on the current row/column as
+        // long as one exists, then fall back to the nearest other line.
+        long along  = dx ? abs(dc) : abs(dr);
+        long across = dx ? abs(dr) : abs(dc);
+        long score = across * 10000 + along;
+        if (score < bestScore) { bestScore = score; best = i; }
+    }
+    return best;
+}
+
+void FenceWindow::ScrollIconIntoView(int idx) {
+    if (idx < 0 || idx >= (int)m_icons.size()) return;
+    const auto& app = m_render->Appearance();
+    if (app.displayMode != 1) return;
+    float rowH = app.iconSize * 2.6f;
+    float contentH = (float)m_render->Height() - ContentTop();
+    float rowTop = m_icons[idx].y;
+    if (rowTop < m_listScroll)
+        m_listScroll = rowTop;
+    else if (rowTop + rowH > m_listScroll + contentH)
+        m_listScroll = rowTop + rowH - contentH;
+    ClampListScroll();
+}
+
+void FenceWindow::NavigateIcons(int vk, bool extend) {
+    if (m_icons.empty()) return;
+    bool listMode = m_render->Appearance().displayMode == 1;
+
+    // Visible icons in reading order (row-major on the grid, top-to-bottom
+    // in the list). The vector order is NOT the visual order: a click moves
+    // the pressed icon to the end so it draws on top, so navigation must key
+    // off positions.
+    std::vector<int> order;
+    order.reserve(m_icons.size());
+    for (int i = 0; i < (int)m_icons.size(); i++)
+        if (IconVisible(i)) order.push_back(i);
+    if (order.empty()) return;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return CellOf(m_icons[a]) < CellOf(m_icons[b]);
+    });
+
+    int from = SelectedIndex();
+    if (from < 0) from = m_hoverIcon;
+    auto it = std::find(order.begin(), order.end(), from);
+    int pos = it == order.end() ? 0 : (int)(it - order.begin());
+    int target = -1;
+
+    if (vk == VK_HOME) {
+        target = order.front();
+    } else if (vk == VK_END) {
+        target = order.back();
+    } else if (it == order.end()) {
+        target = order.front();          // nothing current yet: enter the list
+    } else if (listMode) {
+        float rowH = m_render->Appearance().iconSize * 2.6f;
+        int page = (std::max)(1, (int)(((float)m_render->Height() - ContentTop()) / rowH));
+        int step = (vk == VK_DOWN || vk == VK_RIGHT) ? 1
+                 : (vk == VK_UP || vk == VK_LEFT) ? -1
+                 : (vk == VK_NEXT) ? page : (vk == VK_PRIOR) ? -page : 0;
+        pos = (std::max)(0, (std::min)(pos + step, (int)order.size() - 1));
+        target = order[pos];
+    } else if (vk == VK_LEFT || vk == VK_RIGHT) {
+        // Horizontal flow follows reading order, like Explorer's list view.
+        pos = (std::max)(0, (std::min)(pos + (vk == VK_RIGHT ? 1 : -1),
+                                      (int)order.size() - 1));
+        target = order[pos];
+    } else {
+        target = NeighborIcon(from, 0, vk == VK_UP ? -1 : 1);
+    }
+    if (target < 0) return;
+
+    if (extend && !m_selAnchorPath.empty()) {
+        // Row-major range from the anchor, same rule as Shift+click.
+        int ai = -1;
+        for (int i = 0; i < (int)m_icons.size(); i++)
+            if (m_icons[i].path == m_selAnchorPath) { ai = i; break; }
+        int a = ai >= 0 ? CellOf(m_icons[ai]) : CellOf(m_icons[target]);
+        int b = CellOf(m_icons[target]);
+        if (a > b) std::swap(a, b);
+        m_selectedPaths.clear();
+        for (const auto& e : m_icons) {
+            int c = CellOf(e);
+            if (c >= a && c <= b) m_selectedPaths.push_back(e.path);
+        }
+    } else {
+        SelectOnly(target);
+        m_selAnchorPath = m_icons[target].path;
+    }
+    ClaimSelection();
+    ScrollIconIntoView(target);
+    Redraw();
+}
+
+void FenceWindow::OpenSelection() {
+    std::vector<std::wstring> paths;
+    for (const auto& e : m_icons)
+        if (IsPathSelected(e.path)) paths.push_back(e.path);
+    if (paths.empty() && m_hoverIcon >= 0 && m_hoverIcon < (int)m_icons.size())
+        paths.push_back(m_icons[m_hoverIcon].path);
+    for (const auto& p : paths)
+        ShellExecuteW(m_hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOW);
+}
+
 void FenceWindow::ClampIconPos(float& x, float& y) const {
     IconGrid g = GetIconGrid();
     float minX = kGridPad;
@@ -2748,6 +2870,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         AppendMenuW(menu, MF_STRING, 1, L"Renommer");
         AppendMenuW(menu, MF_STRING, 4, L"Paramètres d'apparence…");
+        AppendMenuW(menu, MF_STRING, 17, L"Nouvelle zone");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
         // Explorer's own 新建 submenu, queried straight into the fence menu.
@@ -2843,6 +2966,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (iconHit >= 0) icon(3, MenuGlyph::Remove);
             icon(1, MenuGlyph::Pencil);    // Rename
             icon(4, MenuGlyph::Sliders);   // Appearance Settings
+            icon(17, MenuGlyph::Grid);     // New Fence
             // The New popup is addressed by position: the shell inserts it
             // without a command id of its own.
             if (newMenuAdded) {
@@ -2891,6 +3015,10 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 break;
             }
             case 4: SettingsPanel::Run(self); break;
+            case 17:
+                if (s_owner)
+                    PostMessage(s_owner, WM_FENCE_NEW, (WPARAM)hwnd, 0);
+                break;
             case 5: {
                 CComPtr<IFileOpenDialog> pDlg;
                 if (SUCCEEDED(pDlg.CoCreateInstance(CLSID_FileOpenDialog))) {
@@ -3106,6 +3234,14 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     self->RemoveIconsByPath(sel);
                 }
             }
+        } else if (self && wp == VK_ESCAPE) {
+            if (!self->m_selectedPaths.empty()) { self->ClearSelection(); self->Redraw(); }
+        } else if (self && wp == VK_RETURN) {
+            self->OpenSelection();
+        } else if (self && !(GetKeyState(VK_CONTROL) & 0x8000) &&
+                   (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN ||
+                    wp == VK_HOME || wp == VK_END || wp == VK_PRIOR || wp == VK_NEXT)) {
+            self->NavigateIcons((int)wp, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
         } else if (self && !self->m_searchFocused &&
                    (GetKeyState(VK_CONTROL) & 0x8000) &&
                    (wp == 'C' || wp == 'X' || wp == 'V' || wp == 'A')) {

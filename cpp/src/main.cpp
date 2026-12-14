@@ -155,6 +155,25 @@ static void WatchDesktopIconVisibility() {
     }
 }
 
+// One place for fence creation (tray menu and a fence's own context menu):
+// default size scaled to the display DPI, then parked with the others when
+// the desktop icons are hidden.
+static void CreateFence(int x, int y) {
+    HDC hdc = GetDC(nullptr);
+    float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
+    ReleaseDC(nullptr, hdc);
+    FenceData fd{ L"f" + std::to_wstring(g_fences.size() + 1),
+                  L"Nouvelle zone",
+                  x, y, (int)(300 * s), (int)(220 * s) };
+    g_fences.push_back(std::make_unique<FenceWindow>(fd));
+    if (g_deskHidden || g_extParked) {
+        // It was created under the hidden icon list; park it with the rest.
+        HWND lv = FindDesktopLV();
+        if (lv) ReparentFence(g_fences.back()->Hwnd(), GetParent(lv));
+    }
+    Config::MarkDirty();
+}
+
 // Anchor the tray menu on the icon's own rectangle (keyboard invocation via
 // NIN_KEYSELECT, or the shell's WM_CONTEXTMENU). Falls back to the cursor when
 // the shell cannot report the icon position.
@@ -238,16 +257,7 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         HDC hdc = GetDC(nullptr);
         float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
         ReleaseDC(nullptr, hdc);
-        FenceData fd{ L"f" + std::to_wstring(g_fences.size()+1),
-                      L"Nouvelle zone",
-                      (int)(100*s), (int)(100*s), (int)(300*s), (int)(220*s) };
-        g_fences.push_back(std::make_unique<FenceWindow>(fd));
-        if (g_deskHidden || g_extParked) {
-            // It was created under the hidden icon list; park it with the rest.
-            HWND lv = FindDesktopLV();
-            if (lv) ReparentFence(g_fences.back()->Hwnd(), GetParent(lv));
-        }
-        Config::MarkDirty();
+        CreateFence((int)(100*s), (int)(100*s));
     } else if (cmd == 101) {
         g_allHidden = !g_allHidden;
         for (auto& f : g_fences) {
@@ -389,6 +399,29 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         return 0;
+    case WM_FENCE_NEW: {
+        // Asked from a fence's context menu: cascade from that fence so the
+        // new zone is clearly related to it, clamped to its monitor.
+        HDC hdc = GetDC(nullptr);
+        float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
+        ReleaseDC(nullptr, hdc);
+        POINT anchor = {};
+        HWND nearWnd = (HWND)wp;
+        if (nearWnd && IsWindow(nearWnd)) {
+            RECT nr = {};
+            GetWindowRect(nearWnd, &nr);
+            anchor = POINT{ nr.left + (int)(40 * s), nr.top + (int)(40 * s) };
+        } else {
+            GetCursorPos(&anchor);
+        }
+        MONITORINFO mi = { sizeof(mi) };
+        GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mi);
+        int w = (int)(300 * s), h = (int)(220 * s);
+        int x = (std::min)((std::max)((int)anchor.x, (int)mi.rcWork.left), (int)mi.rcWork.right - w);
+        int y = (std::min)((std::max)((int)anchor.y, (int)mi.rcWork.top), (int)mi.rcWork.bottom - h);
+        CreateFence(x, y);
+        return 0;
+    }
     case WM_FENCE_DELETE: {
         HWND target = (HWND)wp;
         auto it = std::find_if(g_fences.begin(), g_fences.end(),

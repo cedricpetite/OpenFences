@@ -11,6 +11,7 @@
 #define WM_FENCE_DELETE  (WM_APP + 100)
 #define WM_FENCE_RESHOW  (WM_APP + 101)   // posted to undo an external hide (Win+D)
 #define WM_FENCE_REFRESH (WM_APP + 102)   // source folder changed → re-enumerate
+#define WM_FENCE_NEW     (WM_APP + 103)   // create a fence (wParam = near HWND)
 
 struct FenceData {
     std::wstring id, title;
@@ -235,6 +236,15 @@ private:
     void SelectOnly(int idx);     // selection = { icon }; idx < 0 clears
     int  SelectedIndex() const;   // first selected icon's index, or -1
     void BringSelectedToFront();  // draw order: selected icons on top
+
+    // Keyboard navigation: arrows move the selection over the grid (or the
+    // list order), Home/End jump to the ends, Page keys page the list,
+    // Shift extends from the anchor, Enter opens, Escape clears.
+    bool IconVisible(int idx) const;   // respects a live search filter
+    int  NeighborIcon(int from, int dx, int dy) const;   // spatial step
+    void NavigateIcons(int vk, bool extend);
+    void ScrollIconIntoView(int idx);  // list mode only
+    void OpenSelection();
 
     // Marquee (left-drag rubber band) multi-select, desktop style: the band
     // selects every icon whose cell it touches, live while it sweeps. Ctrl
