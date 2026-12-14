@@ -209,11 +209,25 @@ private:
     bool m_renamePress = false;
     std::wstring m_renamePressPath;
 
+    // Internal icon clipboard (Ctrl+C / Ctrl+X / Ctrl+V), shared app-wide.
+    // A cut only removes the source entries after a successful paste.
+    void CopySelection(bool cut);
+    void PasteClipboard();
+    // Recycle-bin delete for the whole selection, confirmation included.
+    // Used when the shell's single-item context menu cannot cover it.
+    void DeleteSelectedIcons();
+
     // Explorer-style icon states. Hover is an index; the selection is a set
     // of paths (keyed, not indexed, so it survives the bring-to-front
     // reorder a drag performs).
     int m_hoverIcon = -1;
     std::vector<std::wstring> m_selectedPaths;
+    // Anchor for Shift+click range selection (path-keyed: the bring-to-front
+    // reorder a press performs invalidates indexes).
+    std::wstring m_selAnchorPath;
+    // Selection is exclusive app-wide: selecting here clears every other
+    // fence (one highlighted zone at a time, like the desktop itself).
+    void ClaimSelection();
     bool IsPathSelected(const std::wstring& path) const;
     void ClearSelection();
     void SelectOnly(int idx);     // selection = { icon }; idx < 0 clears

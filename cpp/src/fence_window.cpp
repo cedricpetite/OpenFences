@@ -56,6 +56,10 @@ static void NewDbgDumpMenu(HMENU m, int depth) {
     }
 }
 
+// Every live fence (the app runs one UI thread), so a selection can be
+// exclusive app-wide: selecting in one fence clears the others.
+static std::vector<FenceWindow*> s_liveFences;
+
 // Process is DPI-aware (see main.cpp), so this returns the real scale factor
 static float DpiScale() {
     HDC h = GetDC(nullptr);
@@ -149,6 +153,21 @@ static UINT s_cfShellIdList = 0;
 // source) apart from a drop back onto itself (the icon stays).
 static HWND s_lastDropHwnd = nullptr;
 
+// App-wide icon clipboard: Ctrl+C/X fill it from the selection, Ctrl+V pastes
+// it into the focused fence. Entries are snapshots - a cut keeps the source
+// list untouched until the paste actually succeeds.
+struct ClipboardEntry {
+    std::wstring name, path, ext;
+    ULONGLONG size = 0;
+    FILETIME lastWrite = {};
+    bool isDir = false;
+};
+static struct {
+    std::vector<ClipboardEntry> entries;
+    bool cut = false;
+    HWND source = nullptr;
+} s_iconClipboard;
+
 // Move `src` into `folder` for a folder-mapped fence. Returns false when the
 // file already lives there or the move failed — the caller then falls back to
 // pinning the icon, so a blocked move never swallows the drop silently.
@@ -164,6 +183,37 @@ static bool MoveIntoFolder(const std::wstring& src, const std::wstring& folder) 
         return false;                                            // never overwrite
     // COPY_ALLOWED lets a drop from another volume (or a USB stick) work.
     return MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED) != FALSE;
+}
+
+// Copy `src` into `folder` without ever overwriting: on a name clash the copy
+// becomes "name - copie.ext", then "name - copie (2).ext", etc. (Explorer's
+// wording). Directories are left alone - a recursive copy is out of scope.
+static bool CopyIntoFolder(const std::wstring& src, const std::wstring& folder) {
+    if (src.empty() || folder.empty()) return false;
+    DWORD attrs = GetFileAttributesW(src.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return false;
+    size_t slash = src.find_last_of(L'\\');
+    if (slash == std::wstring::npos || slash + 1 >= src.size()) return false;
+    std::wstring name = src.substr(slash + 1);
+    std::wstring base = name, ext;
+    size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        base = name.substr(0, dot);
+        ext = name.substr(dot);
+    }
+    std::wstring dst;
+    for (int i = 0; i < 100; i++) {
+        std::wstring suffix = i == 0 ? L""
+            : (i == 1 ? L" - copie" : L" - copie (" + std::to_wstring(i) + L")");
+        dst = folder;
+        if (dst.back() != L'\\') dst += L'\\';
+        dst += base + suffix + ext;
+        if (GetFileAttributesW(dst.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+        dst.clear();
+    }
+    if (dst.empty()) return false;
+    return CopyFileW(src.c_str(), dst.c_str(), TRUE) != FALSE;
 }
 
 // Label shown under a dropped icon: the file name, extension stripped for
@@ -440,6 +490,7 @@ FenceWindow::FenceWindow(const FenceData& data)
     : m_title(data.title), m_id(data.id), m_x(data.x), m_y(data.y),
       m_autoSort(data.autoSort), m_autoHeight(data.autoHeight)
 {
+    s_liveFences.push_back(this);
     m_render = std::make_unique<RenderContext>(data.w, data.h);
 
     // Fences live *inside* the desktop window tree (see DesktopHost). That
@@ -479,6 +530,8 @@ FenceWindow::FenceWindow(const FenceData& data)
 }
 
 FenceWindow::~FenceWindow() {
+    auto self = std::find(s_liveFences.begin(), s_liveFences.end(), this);
+    if (self != s_liveFences.end()) s_liveFences.erase(self);
     // If the settings panel is open for this fence, tear it down first so it
     // never keeps referencing a fence that is going away.
     SettingsPanel::CloseActiveFor(this);
@@ -608,6 +661,15 @@ bool FenceWindow::IsPathSelected(const std::wstring& path) const {
 }
 
 void FenceWindow::ClearSelection() { m_selectedPaths.clear(); }
+
+void FenceWindow::ClaimSelection() {
+    for (FenceWindow* f : s_liveFences) {
+        if (f == this || f->m_selectedPaths.empty()) continue;
+        f->m_selectedPaths.clear();
+        f->m_selAnchorPath.clear();
+        f->Redraw();
+    }
+}
 
 void FenceWindow::SelectOnly(int idx) {
     m_selectedPaths.clear();
@@ -1003,6 +1065,99 @@ void FenceWindow::RemoveIconsByPath(const std::vector<std::wstring>& paths) {
     Config::MarkDirty();
 }
 
+void FenceWindow::CopySelection(bool cut) {
+    std::vector<ClipboardEntry> next;
+    next.reserve(m_selectedPaths.size());
+    for (const auto& e : m_icons) {
+        if (!IsPathSelected(e.path)) continue;
+        ClipboardEntry ce;
+        ce.name = e.name; ce.path = e.path; ce.ext = e.ext;
+        ce.size = e.size; ce.lastWrite = e.lastWrite; ce.isDir = e.isDir;
+        next.push_back(std::move(ce));
+    }
+    if (next.empty()) return;   // an empty selection leaves the clipboard alone
+    s_iconClipboard.entries = std::move(next);
+    s_iconClipboard.cut = cut;
+    s_iconClipboard.source = m_hwnd;
+}
+
+void FenceWindow::PasteClipboard() {
+    if (s_iconClipboard.entries.empty()) return;
+    std::wstring folder = SourceFolder();
+    int moved = 0;
+    std::vector<std::wstring> pastedFromCut;
+    for (const auto& ce : s_iconClipboard.entries) {
+        if (!folder.empty()) {
+            // Mapped fence: the folder listing is the truth, so the paste
+            // must touch the real files - move for a cut, copy for a copy.
+            if (s_iconClipboard.cut) {
+                if (MoveIntoFolder(ce.path, folder)) {
+                    moved++;
+                    pastedFromCut.push_back(ce.path);
+                }
+            } else if (CopyIntoFolder(ce.path, folder)) {
+                moved++;
+            }
+            continue;
+        }
+        bool exists = false;
+        for (const auto& e : m_icons)
+            if (lstrcmpiW(e.path.c_str(), ce.path.c_str()) == 0) { exists = true; break; }
+        if (exists) continue;   // one entry per file: never duplicate an icon
+        AddIcon(ce.name, ce.path, (float)kGridPad, ContentTop() + kGridPad);
+        pastedFromCut.push_back(ce.path);
+    }
+    if (moved) RefreshFromSource();
+
+    if (s_iconClipboard.cut) {
+        HWND srcHwnd = s_iconClipboard.source;
+        if (!pastedFromCut.empty() && srcHwnd && srcHwnd != m_hwnd && IsWindow(srcHwnd)) {
+            auto* src = (FenceWindow*)GetWindowLongPtr(srcHwnd, GWLP_USERDATA);
+            if (src) src->RemoveIconsByPath(pastedFromCut);
+        }
+        // A cut is consumed by its paste; a copy stays for repeated pastes.
+        s_iconClipboard.entries.clear();
+        s_iconClipboard.cut = false;
+        s_iconClipboard.source = nullptr;
+    }
+}
+
+void FenceWindow::DeleteSelectedIcons() {
+    std::vector<std::wstring> paths;
+    paths.reserve(m_selectedPaths.size());
+    for (const auto& p : m_selectedPaths)
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
+            paths.push_back(p);
+    if (paths.empty()) return;
+
+    std::wstring msg = paths.size() == 1
+        ? L"Mettre cet élément à la corbeille ?"
+        : L"Mettre ces " + std::to_wstring(paths.size()) + L" éléments à la corbeille ?";
+    // Owner window (not the desktop child) so the dialog reliably reaches
+    // the foreground, the same way the fence-delete confirmation does.
+    HWND owner = Owner() ? Owner() : m_hwnd;
+    if (MessageBoxW(owner, msg.c_str(), L"openFences",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+
+    // SHFileOperation wants a double-NUL-terminated list.
+    std::wstring from;
+    for (const auto& p : paths) { from += p; from += L'\0'; }
+    from += L'\0';
+    SHFILEOPSTRUCTW op = {};
+    op.hwnd   = owner;
+    op.wFunc  = FO_DELETE;
+    op.pFrom  = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    if (SHFileOperationW(&op) != 0 || op.fAnyOperationsAborted) return;
+
+    // Drop only the icons whose file really left (locked files stay).
+    std::vector<std::wstring> gone;
+    for (const auto& p : paths)
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) gone.push_back(p);
+    if (!gone.empty()) RemoveIconsByPath(gone);
+}
+
 // ── Marquee (rubber-band) multi-select ──
 
 RECT FenceWindow::MarqueeRect() const {
@@ -1041,6 +1196,7 @@ void FenceWindow::UpdateMarqueeSelection() {
         if (!ContainsPath(next, ic.path)) next.push_back(ic.path);
     }
     m_selectedPaths = std::move(next);
+    if (!m_selectedPaths.empty()) ClaimSelection();
 }
 
 void FenceWindow::SetDragOver(bool over) {
@@ -1766,6 +1922,7 @@ static HRESULT CreateNewMenuHandler(PCIDLIST_ABSOLUTE pidlFolder, IContextMenu**
 
 // The fence-only verb is placed far above the shell's command-id range.
 static const int kCmdRemoveFromFence = 0x8001;
+static const int kCmdDeleteSelection = 0x8002;
 static const int kCmdSortByName  = 0x8010;
 static const int kCmdSortByDate  = 0x8011;
 static const int kCmdSortByType  = 0x8012;
@@ -1780,10 +1937,11 @@ static const int kCmdSortDesc    = 0x8015;
 // `renameChosen` when the shell's 重命名 verb was picked (the caller starts
 // the fence's in-place rename instead of handing it to Explorer).
 static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
-                                const std::wstring& displayName, POINT ptScreen,
+                                const std::wstring& displayName, int selCount,
+                                POINT ptScreen,
                                 bool& invoked, bool& removeChosen,
-                                bool& renameChosen) {
-    invoked = removeChosen = renameChosen = false;
+                                bool& renameChosen, bool& deleteChosen) {
+    invoked = removeChosen = renameChosen = deleteChosen = false;
 
     CComPtr<IContextMenu> spCM;
     if (FAILED(CreateShellContextMenu(path, &spCM)) || !spCM) return false;
@@ -1802,8 +1960,12 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
 
     // The shell's rename verb would start Explorer's rename in ITS view
     // (invisible when desktop icons are hidden); intercept its command id so
-    // the fence renames in place instead.
+    // the fence renames in place instead. The delete verb is intercepted too:
+    // this menu was built for one item, and our bulk delete covers the whole
+    // selection with an explicit confirmation.
     int renameCmdId = 0;
+    int deletePos = -1;
+    int deleteCmdId = 0;
     int itemCount = GetMenuItemCount(menu);
     for (int i = 0; i < itemCount; i++) {
         MENUITEMINFOW mii = { sizeof(mii) };
@@ -1813,17 +1975,27 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
         char verb[64] = {};
         // _stricmp, not lstrcmpiA: the canonical shell verb is ASCII, and the
         // case-insensitive compare must not depend on the user's locale.
-        if (SUCCEEDED(spCM->GetCommandString(mii.wID - 1, GCS_VERBA, nullptr,
-                                             verb, sizeof(verb))) &&
-            _stricmp(verb, "rename") == 0) {
-            renameCmdId = (int)mii.wID;
-            break;
-        }
+        if (FAILED(spCM->GetCommandString(mii.wID - 1, GCS_VERBA, nullptr,
+                                         verb, sizeof(verb))))
+            continue;
+        if (_stricmp(verb, "rename") == 0)      renameCmdId = (int)mii.wID;
+        else if (_stricmp(verb, "delete") == 0) { deleteCmdId = (int)mii.wID; deletePos = i; }
+        if (renameCmdId && deleteCmdId) break;
+    }
+
+    // The shell's delete only knows the clicked file: swap it, in place, for
+    // our selection-wide delete (explicit recycle-bin confirmation). One
+    // "Supprimer" in the menu, no ambiguity about what it covers.
+    if (deleteCmdId && deletePos >= 0) {
+        DeleteMenu(menu, (UINT)deletePos, MF_BYPOSITION);
+        InsertMenuW(menu, (UINT)deletePos, MF_BYPOSITION | MF_STRING,
+                    kCmdDeleteSelection, L"Supprimer");
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    std::wstring rm = std::wstring(L"Retirer de la zone") +
-                      L"  \"" + displayName + L"\"";
+    std::wstring rm = selCount > 1
+        ? L"Retirer " + std::to_wstring(selCount) + L" éléments de la zone"
+        : std::wstring(L"Retirer de la zone") + L"  \"" + displayName + L"\"";
     AppendMenuW(menu, MF_STRING, kCmdRemoveFromFence, rm.c_str());
 
     // Win11 look first: we repaint the (identical) HMENU contents ourselves,
@@ -1844,6 +2016,10 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
     }
     if (renameCmdId && idCmd == renameCmdId) {
         renameChosen = true;
+        return true;
+    }
+    if (idCmd == kCmdDeleteSelection) {
+        deleteChosen = true;
         return true;
     }
     if (idCmd >= 1 && idCmd <= 0x7FFF) {
@@ -1997,6 +2173,9 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN: {
         if (!self) return 0;
         int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        // Clicking anywhere on the fence claims the keyboard: F2 renames the
+        // selection, Ctrl+C/X/V move icons around.
+        self->TakeKeyboardFocus();
         self->m_renamePress = false;
 
         // List-mode scrollbar hit test (before icon/chevron/move handling)
@@ -2073,18 +2252,48 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // Icon → select it and arm a drag inside the fence
         int hit = self->HitTestIcon(mx, my);
         if (hit >= 0) {
-            // Claim the keyboard with the press, so F2 renames the selection.
-            self->TakeKeyboardFocus();
             std::wstring pressedPath = self->m_icons[hit].path;
+            bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            // Snapshot BEFORE the selection below changes: only a press on
+            // the already-selected single icon arms rename on release.
+            bool wasOnlySelected = self->m_selectedPaths.size() == 1 &&
+                                   self->IsPathSelected(pressedPath);
+            // Explorer selection rules: a plain press collapses to the icon
+            // (unless it is already part of the selection, which is kept so
+            // the whole group drags), Ctrl toggles one icon, Shift extends a
+            // row-major range from the last anchor.
+            if (shift && !self->m_selAnchorPath.empty()) {
+                int ai = -1;
+                for (int i = 0; i < (int)self->m_icons.size(); i++)
+                    if (self->m_icons[i].path == self->m_selAnchorPath) { ai = i; break; }
+                if (ai >= 0) {
+                    int a = self->CellOf(self->m_icons[ai]);
+                    int b = self->CellOf(self->m_icons[hit]);
+                    if (a > b) std::swap(a, b);
+                    self->m_selectedPaths.clear();
+                    for (const auto& e : self->m_icons) {
+                        int c = self->CellOf(e);
+                        if (c >= a && c <= b) self->m_selectedPaths.push_back(e.path);
+                    }
+                } else {
+                    self->SelectOnly(hit);
+                }
+            } else if (ctrl) {
+                auto& sel = self->m_selectedPaths;
+                auto it = std::find(sel.begin(), sel.end(), pressedPath);
+                if (it != sel.end()) sel.erase(it);
+                else sel.push_back(pressedPath);
+                self->m_selAnchorPath = pressedPath;
+            } else {
+                if (!self->IsPathSelected(pressedPath)) self->SelectOnly(hit);
+                self->m_selAnchorPath = pressedPath;
+            }
+            if (!self->m_selectedPaths.empty()) self->ClaimSelection();
             // Pressing the already-selected single icon arms rename on
             // release (Explorer's second-click); a drag cancels it.
-            self->m_renamePress = self->m_selectedPaths.size() == 1 &&
-                                  self->IsPathSelected(pressedPath);
+            self->m_renamePress = !ctrl && !shift && wasOnlySelected;
             self->m_renamePressPath = pressedPath;
-            // Explorer selection rule: pressing an already-selected icon
-            // keeps the multi-selection (the whole group will drag
-            // together); pressing any other icon collapses it to a single.
-            if (!self->IsPathSelected(pressedPath)) self->SelectOnly(hit);
             // Bring the WHOLE selection to the front so it draws above the
             // rest while dragging. That reorders the vector, so re-locate
             // every index by path afterwards.
@@ -2098,6 +2307,12 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (self->m_icons[i].path == pressedPath) hit = i;
             }
             self->m_hoverIcon = hit;
+            // Ctrl+click that removed the icon leaves nothing to drag.
+            if (!self->IsPathSelected(pressedPath)) {
+                self->m_dragIcon = -1;
+                self->Redraw();
+                return 0;
+            }
             self->m_dragIcon = hit;         // the pressed icon leads the group
             self->m_dragDirX = 0;
             self->m_dragMoved = false;      // real drag starts past the
@@ -2120,6 +2335,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             } else {
                 self->m_marqueeBase.clear();
                 self->ClearSelection();
+                self->m_selAnchorPath.clear();
             }
             self->m_marqAX = self->m_marqCX = mx;
             self->m_marqAY = self->m_marqCY = my;
@@ -2446,6 +2662,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (self && iconHit >= 0) {
             if (!self->IsPathSelected(self->m_icons[iconHit].path))
                 self->SelectOnly(iconHit);
+            self->ClaimSelection();
             self->m_hoverIcon = iconHit;
             self->Redraw();
         }
@@ -2470,17 +2687,26 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // Icon → show the real Explorer context menu (Open / Cut / Copy /
         // Delete / Properties …) with our fence-only verb appended.
         if (self && iconHit >= 0) {
-            bool invoked = false, removeChosen = false, renameChosen = false;
+            int selCount = (int)self->m_selectedPaths.size();
+            bool invoked = false, removeChosen = false, renameChosen = false,
+                 deleteChosen = false;
             if (RunShellContextMenu(hwnd, self->m_icons[iconHit].path,
-                                    self->m_icons[iconHit].name, pt,
-                                    invoked, removeChosen, renameChosen)) {
+                                    self->m_icons[iconHit].name, selCount, pt,
+                                    invoked, removeChosen, renameChosen, deleteChosen)) {
                 if (renameChosen) {
                     // Rename right here in the fence instead of letting the
                     // shell rename the desktop/Explorer copy.
                     self->SelectOnly(iconHit);
                     self->EnterIconRename(iconHit);
                 } else if (removeChosen) {
-                    eraseIcon(iconHit);
+                    if (selCount > 1) {
+                        auto sel = self->m_selectedPaths;   // erased in place
+                        self->RemoveIconsByPath(sel);
+                    } else {
+                        eraseIcon(iconHit);
+                    }
+                } else if (deleteChosen) {
+                    self->DeleteSelectedIcons();
                 } else if (invoked) {
                     // If the shell command got rid of the file (e.g. Delete),
                     // don't leave a dangling icon behind in the fence.
@@ -2496,8 +2722,10 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // Fence-level menu (background, or fallback when the shell menu fails)
         HMENU menu = CreatePopupMenu();
         if (iconHit >= 0 && self) {
-            std::wstring rm = std::wstring(L"Retirer") + L" \"" +
-                              self->m_icons[iconHit].name + L"\"";
+            int selCount = (int)self->m_selectedPaths.size();
+            std::wstring rm = selCount > 1
+                ? L"Retirer " + std::to_wstring(selCount) + L" éléments"
+                : std::wstring(L"Retirer") + L" \"" + self->m_icons[iconHit].name + L"\"";
             AppendMenuW(menu, MF_STRING, 3, rm.c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
@@ -2634,7 +2862,14 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (s_owner)
                     PostMessage(s_owner, WM_FENCE_DELETE, (WPARAM)hwnd, 0);
                 break;
-            case 3: eraseIcon(iconHit); break;
+            case 3:
+                if (self->m_selectedPaths.size() > 1) {
+                    auto sel = self->m_selectedPaths;
+                    self->RemoveIconsByPath(sel);
+                } else {
+                    eraseIcon(iconHit);
+                }
+                break;
             case 4: SettingsPanel::Run(self); break;
             case 5: {
                 CComPtr<IFileOpenDialog> pDlg;
@@ -2839,6 +3074,25 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // Rename the selected entry, Explorer style.
             int idx = self->SelectedIndex();
             if (idx >= 0) self->EnterIconRename(idx);
+        } else if (self && !self->m_searchFocused &&
+                   (GetKeyState(VK_CONTROL) & 0x8000) &&
+                   (wp == 'C' || wp == 'X' || wp == 'V' || wp == 'A')) {
+            if (wp == 'V') {
+                self->PasteClipboard();
+            } else if (wp == 'A') {
+                // Select all (only the visible entries while a search runs).
+                self->m_selectedPaths.clear();
+                for (int i = 0; i < (int)self->m_icons.size(); i++) {
+                    if (self->SearchActive() &&
+                        (i >= (int)self->m_filterBits.size() || !self->m_filterBits[i]))
+                        continue;
+                    self->m_selectedPaths.push_back(self->m_icons[i].path);
+                }
+                if (!self->m_selectedPaths.empty()) self->ClaimSelection();
+                self->Redraw();
+            } else {
+                self->CopySelection(wp == 'X');
+            }
         } else if (self && self->IsMapped() && wp == 'F' &&
                    (GetKeyState(VK_CONTROL) & 0x8000)) {
             self->FocusSearch();
