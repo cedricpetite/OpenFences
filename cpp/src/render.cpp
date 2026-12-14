@@ -29,9 +29,11 @@ RenderContext::RenderContext(UINT w, UINT h) : m_width(w), m_height(h) {
     // The render target itself runs at 96 DPI so that 1 DIP == 1 physical
     // pixel and all layout math (which is done in pixels) stays exact.
     HDC sdpi = GetDC(nullptr);
-    m_dpiX = (float)GetDeviceCaps(sdpi, LOGPIXELSX);
-    m_dpiY = (float)GetDeviceCaps(sdpi, LOGPIXELSY);
-    ReleaseDC(nullptr, sdpi);
+    m_dpiX = sdpi ? (float)GetDeviceCaps(sdpi, LOGPIXELSX) : 96.0f;
+    m_dpiY = sdpi ? (float)GetDeviceCaps(sdpi, LOGPIXELSY) : 96.0f;
+    if (sdpi) ReleaseDC(nullptr, sdpi);
+    if (m_dpiX <= 0) m_dpiX = 96.0f;   // never scale the whole UI to zero
+    if (m_dpiY <= 0) m_dpiY = 96.0f;
     ScaleAppearance();
     AdoptDesktopIconSize(QueryDesktopIconSizePx());   // 0 = keep the design size
 
@@ -41,7 +43,10 @@ RenderContext::RenderContext(UINT w, UINT h) : m_width(w), m_height(h) {
     rt.dpiX = 96.0f; rt.dpiY = 96.0f;
     rt.usage = D2D1_RENDER_TARGET_USAGE_NONE;
     rt.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
-    m_d2dFactory->CreateWicBitmapRenderTarget(m_wicBitmap, &rt, &m_d2dTarget);
+    if (FAILED(m_d2dFactory->CreateWicBitmapRenderTarget(m_wicBitmap, &rt,
+                                                         &m_d2dTarget)) ||
+        !m_d2dTarget)
+        return;   // every later stage needs a live target
 
     // Rounded stroke for the collapse chevron. Factory-level and independent
     // of the render target, so it is created exactly once per RenderContext —
@@ -156,6 +161,7 @@ RenderContext::~RenderContext() {
 }
 
 bool RenderContext::CreateBrushes() {
+    if (!m_d2dTarget) return false;
     auto b = [&](const float* c, ID2D1SolidColorBrush** out) {
         D2D1_COLOR_F color{c[0], c[1], c[2], c[3]};
         m_d2dTarget->CreateSolidColorBrush(color, out);
@@ -291,9 +297,11 @@ void RenderContext::BuildTitleBarPaths() {
 }
 
 bool RenderContext::CreateTextFormats() {
+    if (!m_dwFactory) return false;
     m_dwFactory->CreateTextFormat(m_app.fontName, nullptr,
         DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, m_app.fontSize, L"fr-FR", &m_titleFormat);
+    if (!m_titleFormat) return false;   // nothing else can be drawn safely
     m_titleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     // Vertical centering + configurable horizontal alignment (left/center/right)
     m_titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -305,6 +313,7 @@ bool RenderContext::CreateTextFormats() {
     m_dwFactory->CreateTextFormat(m_app.fontName, nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, m_app.iconSize, L"fr-FR", &m_iconFormat);
+    if (!m_iconFormat) return false;
     m_iconFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     m_iconFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);  // center labels under icons
 
@@ -675,8 +684,12 @@ void RenderContext::SetBackdrop(const BYTE* bgrx, int w, int h) {
 static const D2D1_BITMAP_INTERPOLATION_MODE INTERP_HIGH_QUALITY_CUBIC =
     (D2D1_BITMAP_INTERPOLATION_MODE)1;
 
-bool RenderContext::BeginDraw() { m_d2dTarget->BeginDraw(); return true; }
-bool RenderContext::EndDraw() { return SUCCEEDED(m_d2dTarget->EndDraw()); }
+bool RenderContext::BeginDraw() {
+    if (!m_d2dTarget) return false;
+    m_d2dTarget->BeginDraw();
+    return true;
+}
+bool RenderContext::EndDraw() { return m_d2dTarget && SUCCEEDED(m_d2dTarget->EndDraw()); }
 
 bool RenderContext::DrawFence(const std::wstring& title,
                                const std::vector<IconEntry>& icons,
@@ -688,6 +701,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
                                bool chevronHover, bool chevronDown,
                                float scrollY,
                                const FenceViewState* view) {
+    if (!m_d2dTarget) return false;
     float w = (float)m_width, h = (float)m_height;
     float r = m_app.r, th = m_app.titleH;
     auto& ctx = *m_d2dTarget.p;
@@ -1238,7 +1252,12 @@ bool RenderContext::Resize(UINT w, UINT h) {
     rt.dpiX = 96.0f; rt.dpiY = 96.0f;   // 1 DIP == 1 physical pixel (see ctor)
     rt.usage = D2D1_RENDER_TARGET_USAGE_NONE;
     rt.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
-    m_d2dFactory->CreateWicBitmapRenderTarget(m_wicBitmap, &rt, &m_d2dTarget);
+    if (FAILED(m_d2dFactory->CreateWicBitmapRenderTarget(m_wicBitmap, &rt,
+                                                         &m_d2dTarget)) ||
+        !m_d2dTarget) {
+        m_d2dTarget.Release();
+        return false;
+    }
     RebuildStyles();   // brushes + text formats against the fresh target
 
     if (m_memDC) {

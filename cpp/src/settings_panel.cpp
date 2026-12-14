@@ -40,9 +40,9 @@ static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi 
 
 static float DpiScale() {
     HDC h = GetDC(nullptr);
-    int d = GetDeviceCaps(h, LOGPIXELSX);
-    ReleaseDC(nullptr, h);
-    return d / 96.0f;
+    int d = h ? GetDeviceCaps(h, LOGPIXELSX) : 0;
+    if (h) ReleaseDC(nullptr, h);
+    return d > 0 ? d / 96.0f : 1.0f;
 }
 
 SettingsPanel* SettingsPanel::s_active = nullptr;
@@ -198,7 +198,8 @@ void SettingsPanel::RunLoop() {
 // ── Panel palette (brushes + text formats) ──
 
 void SettingsPanel::CreatePanelBrushes() {
-    auto* t = m_render->Target();
+    auto* t = m_render ? m_render->Target() : nullptr;
+    if (!t) return;
     auto mk = [&](float r, float g, float b, float a, ID2D1SolidColorBrush** out) {
         t->CreateSolidColorBrush(D2D1::ColorF(r, g, b, a), out);
     };
@@ -223,7 +224,8 @@ void SettingsPanel::CreatePanelBrushes() {
 }
 
 void SettingsPanel::CreatePanelFormats() {
-    auto* dw = m_render->WriteFactory();
+    auto* dw = m_render ? m_render->WriteFactory() : nullptr;
+    if (!dw) return;
     float s = m_ls;   // text follows the layout scale, not the DPI alone
     auto mk = [&](float px, DWRITE_FONT_WEIGHT w, IDWriteTextFormat** out) {
         dw->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,

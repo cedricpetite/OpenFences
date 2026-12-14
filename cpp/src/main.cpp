@@ -8,6 +8,7 @@
 #include "render.h"
 #include "fence_window.h"
 #include "context_menu.h"
+#include "settings_panel.h"
 #include "menu_icons.h"
 #include "config.h"
 #include "resource.h"
@@ -20,6 +21,16 @@
 std::vector<std::unique_ptr<FenceWindow>> g_fences;
 static HWND g_owner = nullptr;
 static UINT g_taskbarCreated = 0;   // broadcast when explorer (re)starts
+
+// Physical-pixels-per-DIP factor for the primary display. GetDC can fail in
+// a stressed session; fall back to 96 DPI rather than letting every metric
+// collapse to zero.
+static float ScreenScale() {
+    HDC hdc = GetDC(nullptr);
+    int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 0;
+    if (hdc) ReleaseDC(nullptr, hdc);
+    return dpi > 0 ? dpi / 96.0f : 1.0f;
+}
 
 // ── DPI 感知 ──
 // Without this, Windows virtualizes the process at 96 DPI on scaled displays
@@ -159,9 +170,7 @@ static void WatchDesktopIconVisibility() {
 // default size scaled to the display DPI, then parked with the others when
 // the desktop icons are hidden.
 static void CreateFence(int x, int y) {
-    HDC hdc = GetDC(nullptr);
-    float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
-    ReleaseDC(nullptr, hdc);
+    float s = ScreenScale();
     FenceData fd{ L"f" + std::to_wstring(g_fences.size() + 1),
                   L"Nouvelle zone",
                   x, y, (int)(300 * s), (int)(220 * s) };
@@ -254,9 +263,7 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
     if (cmd == 100) {
-        HDC hdc = GetDC(nullptr);
-        float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
-        ReleaseDC(nullptr, hdc);
+        float s = ScreenScale();
         CreateFence((int)(100*s), (int)(100*s));
     } else if (cmd == 101) {
         g_allHidden = !g_allHidden;
@@ -302,6 +309,9 @@ static void RebuildFences() {
     for (auto& f : g_fences)
         saved.push_back({ f->GetData(), f->Icons(), f->IsCollapsed(),
                           f->GetRender().Appearance(), f->ExpandedHeight() });
+    // The recreated fences may reuse the old HWND values; undo records and a
+    // pending cut would then target the wrong zone.
+    FenceWindow::ClearTransientState();
     g_fences.clear();   // dtors see the dead HWNDs and skip DestroyWindow
     for (auto& s : saved) {
         auto f = std::make_unique<FenceWindow>(s.data);
@@ -342,7 +352,20 @@ static void RebuildFences() {
 }
 
 LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == g_taskbarCreated && g_taskbarCreated) { RebuildFences(); return 0; }
+    if (msg == g_taskbarCreated && g_taskbarCreated) {
+        // Explorer restarted: every tray icon was dropped with it, so put
+        // ours back before doing anything else.
+        AddTrayIcon(hwnd);
+        // A nested UI (settings panel or Fluent menu) still has a fence
+        // object on its call stack; freeing the fences now would leave that
+        // frame pointing at destroyed memory. Retry once the UI closes.
+        if (SettingsPanel::IsActive() || FluentMenu::IsRunning()) {
+            SetTimer(hwnd, 4, 400, nullptr);
+            return 0;
+        }
+        RebuildFences();
+        return 0;
+    }
     switch (msg) {
     case WM_CREATE: AddTrayIcon(hwnd); return 0;
     case WM_TRAYICON: {
@@ -398,13 +421,17 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Config::SaveNow();
             return 0;
         }
+        if (wp == 4) {   // explorer-restart rebuild deferred behind a modal UI
+            if (SettingsPanel::IsActive() || FluentMenu::IsRunning()) return 0;
+            KillTimer(hwnd, 4);
+            RebuildFences();
+            return 0;
+        }
         return 0;
     case WM_FENCE_NEW: {
         // Asked from a fence's context menu: cascade from that fence so the
         // new zone is clearly related to it, clamped to its monitor.
-        HDC hdc = GetDC(nullptr);
-        float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
-        ReleaseDC(nullptr, hdc);
+        float s = ScreenScale();
         POINT anchor = {};
         HWND nearWnd = (HWND)wp;
         if (nearWnd && IsWindow(nearWnd)) {
@@ -417,8 +444,10 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MONITORINFO mi = { sizeof(mi) };
         GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mi);
         int w = (int)(300 * s), h = (int)(220 * s);
-        int x = (std::min)((std::max)((int)anchor.x, (int)mi.rcWork.left), (int)mi.rcWork.right - w);
-        int y = (std::min)((std::max)((int)anchor.y, (int)mi.rcWork.top), (int)mi.rcWork.bottom - h);
+        int maxX = (std::max)((int)mi.rcWork.left, (int)mi.rcWork.right - w);
+        int maxY = (std::max)((int)mi.rcWork.top, (int)mi.rcWork.bottom - h);
+        int x = (std::min)((std::max)((int)anchor.x, (int)mi.rcWork.left), maxX);
+        int y = (std::min)((std::max)((int)anchor.y, (int)mi.rcWork.top), maxY);
         CreateFence(x, y);
         return 0;
     }
@@ -433,6 +462,10 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"\" ?\n\nCette action est irréversible.";
             if (MessageBoxW(g_owner, text.c_str(), L"openFences",
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+                // Undo snapshots and a pending cut both key off the HWND;
+                // Windows may hand that value to the next fence, so drop
+                // them before the window goes away.
+                FenceWindow::ClearTransientState();
                 g_fences.erase(it);
                 Config::MarkDirty();
             }
@@ -477,9 +510,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     // Scale default layout to physical pixels (design values are at 96 DPI)
-    HDC hdc = GetDC(nullptr);
-    float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
-    ReleaseDC(nullptr, hdc);
+    float s = ScreenScale();
 
     // Restore the persisted layout (fences, icons, appearance). Only a
     // missing/unreadable config falls back to the three starter fences — an

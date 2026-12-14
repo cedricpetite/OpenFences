@@ -35,4 +35,8 @@ public:
     /// they appear in the HMENU (text, MF_CHECKED state, separators,
     /// submenus); there is no default-verb icon logic.
     static int Run(HWND owner, HMENU menu, POINT ptScreen);
+
+    /// True while a menu's blocking message loop is running (an explorer
+    /// restart must not tear down fences still referenced by its call stack).
+    static bool IsRunning();
 };

@@ -23,39 +23,6 @@ static DWORD s_focusAttachedThread = 0;
 // Inset between the fence border and the icon grid (also the free-drag clamp)
 static const float kGridPad = 4.0f;
 
-// ── TEMP DEBUG: new-menu diagnostics ──
-static void NewDbg(const wchar_t* fmt, ...) {
-#ifdef _DEBUG
-    wchar_t buf[1024];
-    va_list ap; va_start(ap, fmt);
-    _vsnwprintf_s(buf, _TRUNCATE, fmt, ap);
-    va_end(ap);
-    // Temp-folder log: never a hardcoded developer path, and Release builds
-    // compile the whole thing out.
-    wchar_t path[MAX_PATH] = {};
-    if (!GetTempPathW(MAX_PATH, path)) return;
-    wcscat_s(path, L"openFences_newmenu_dbg.log");
-    FILE* f = _wfopen(path, L"a, ccs=UTF-8");
-    if (f) { fwprintf(f, L"%s\r\n", buf); fclose(f); }
-#else
-    (void)fmt;
-#endif
-}
-static void NewDbgDumpMenu(HMENU m, int depth) {
-    int n = GetMenuItemCount(m);
-    for (int i = 0; i < n; i++) {
-        MENUITEMINFOW mii = { sizeof(mii) };
-        mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_SUBMENU | MIIM_STRING;
-        wchar_t text[256] = {};
-        mii.dwTypeData = text; mii.cch = 256;
-        if (!GetMenuItemInfoW(m, i, TRUE, &mii)) continue;
-        NewDbg(L"  %*s[%d] id=%u type=0x%x sub=%d text=\"%s\"",
-               depth * 2, L"", i, mii.wID, mii.fType,
-               mii.hSubMenu ? 1 : 0, text);
-        if (mii.hSubMenu && depth < 2) NewDbgDumpMenu(mii.hSubMenu, depth + 1);
-    }
-}
-
 // Every live fence (the app runs one UI thread), so a selection can be
 // exclusive app-wide: selecting in one fence clears the others.
 static std::vector<FenceWindow*> s_liveFences;
@@ -63,9 +30,9 @@ static std::vector<FenceWindow*> s_liveFences;
 // Process is DPI-aware (see main.cpp), so this returns the real scale factor
 static float DpiScale() {
     HDC h = GetDC(nullptr);
-    int d = GetDeviceCaps(h, LOGPIXELSX);
-    ReleaseDC(nullptr, h);
-    return d / 96.0f;
+    int d = h ? GetDeviceCaps(h, LOGPIXELSX) : 0;
+    if (h) ReleaseDC(nullptr, h);
+    return d > 0 ? d / 96.0f : 1.0f;
 }
 
 // Alignment grid step in physical pixels (0 = snapping off). The size is a
@@ -255,6 +222,15 @@ static void Redo() {
     Config::MarkDirty();
 }
 
+void FenceWindow::ClearTransientState() {
+    s_undoStack.clear();
+    s_redoStack.clear();
+    s_pendingDragUndo.clear();
+    s_iconClipboard.entries.clear();
+    s_iconClipboard.cut = false;
+    s_iconClipboard.source = nullptr;
+}
+
 // Move `src` into `folder` for a folder-mapped fence. Returns false when the
 // file already lives there or the move failed — the caller then falls back to
 // pinning the icon, so a blocked move never swallows the drop silently.
@@ -398,8 +374,11 @@ public:
                 wchar_t path[MAX_PATH];
                 if (!DragQueryFileW(hdrop, i, path, MAX_PATH)) continue;
                 handled = true;
-                if (!destFolder.empty() && MoveIntoFolder(path, destFolder)) {
-                    moved++;
+                if (!destFolder.empty()) {
+                    // A mapped fence mirrors the folder: the listing is the
+                    // only truth, so a move that could not happen must not
+                    // leave a phantom icon behind.
+                    if (MoveIntoFolder(path, destFolder)) moved++;
                     continue;
                 }
                 self->AddIcon(DisplayLabelForPath(path), path, dx, dy);
@@ -438,8 +417,8 @@ public:
                 // A mapped fence's icons are the folder listing, not a private
                 // list: the drop must really move the file in, otherwise the icon
                 // appears and then vanishes on the next re-enumeration.
-                if (!destFolder.empty() && MoveIntoFolder(parsePath, destFolder)) {
-                    moved++;
+                if (!destFolder.empty()) {
+                    if (MoveIntoFolder(parsePath, destFolder)) moved++;
                     continue;
                 }
                 self->AddIcon(displayName, parsePath, dx, dy);
@@ -1238,13 +1217,15 @@ void FenceWindow::BeginShellDrag() {
     DWORD effect = DROPEFFECT_MOVE;
     s_lastDropHwnd = nullptr;
     s_pendingDragUndo.clear();   // the capture settle below is not its own step
-    DoDragDrop(dataObj, src, DROPEFFECT_MOVE, &effect);
+    HRESULT hrDrag = DoDragDrop(dataObj, src, DROPEFFECT_MOVE, &effect);
     src->Release();
 
     // OLE took the mouse capture, so WM_CAPTURECHANGED already settled the
     // group; this is a no-op unless the drag loop never moved capture.
     SettleDragGroup();
-    if (effect == DROPEFFECT_MOVE && s_lastDropHwnd != m_hwnd)
+    // A failed DoDragDrop may leave `effect` untouched; only a successful
+    // drop outside this fence means the entries really left the zone.
+    if (SUCCEEDED(hrDrag) && effect == DROPEFFECT_MOVE && s_lastDropHwnd != m_hwnd)
         RemoveIconsByPath(paths);
     FenceWindow* target = FenceFromHwnd(s_lastDropHwnd);
     if (!target || !target->IsMapped())
@@ -1973,10 +1954,7 @@ void FenceWindow::EnterIconRename(int idx) {
     if (!m_cursorTimer) m_cursorTimer = SetTimer(m_hwnd, 1, 530, nullptr);
     // Same focus trick as the title rename: a desktop child can only hold
     // keyboard focus with our input queue attached to the foreground thread.
-    HWND fg = GetForegroundWindow();
     TakeKeyboardFocus();
-    NewDbg(L"EnterIconRename idx=%d fg=0x%p attach=%d focus=0x%p",
-           idx, fg, s_focusAttachedThread != 0, GetFocus());
     Redraw();
 }
 
@@ -1984,8 +1962,6 @@ void FenceWindow::ExitIconRename(bool commit) {
     if (m_renameIcon < 0) return;
     int idx = m_renameIcon;
     m_renameIcon = -1;
-    NewDbg(L"ExitIconRename commit=%d buf=\"%s\" ext=\"%s\"",
-           commit, m_iconRenameBuf.c_str(), m_iconRenameExt.c_str());
     if (commit && idx < (int)m_icons.size()) {
         // Explorer only keeps the old extension when the typed name has none
         // of its own: renaming "a.png" to "b.jpeg" must not yield
@@ -2137,16 +2113,10 @@ static HRESULT CreateNewMenuHandler(PCIDLIST_ABSOLUTE pidlFolder, IContextMenu**
 
     CComPtr<IContextMenu> spCM;
     HRESULT hr = spCM.CoCreateInstance(kCLSID_NewMenu, nullptr, CLSCTX_INPROC_SERVER);
-    NewDbg(L"CreateNewMenuHandler: pidl=%p isEmpty=%d CoCreate=0x%08X",
-           pidlFolder, pidlFolder ? ILIsEmpty(pidlFolder) : -1, (unsigned)hr);
     if (SUCCEEDED(hr)) {
         CComPtr<IShellExtInit> spInit;
         hr = spCM.QueryInterface(&spInit);
-        NewDbg(L"  QI IShellExtInit=0x%08X", (unsigned)hr);
-        if (SUCCEEDED(hr)) {
-            hr = spInit->Initialize(pidlFolder, nullptr, nullptr);
-            NewDbg(L"  Initialize=0x%08X", (unsigned)hr);
-        }
+        if (SUCCEEDED(hr)) hr = spInit->Initialize(pidlFolder, nullptr, nullptr);
     }
     if (SUCCEEDED(hr)) *ppCM = spCM.Detach();
     return hr;
@@ -2186,9 +2156,6 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
         DestroyMenu(menu);
         return false;
     }
-    NewDbg(L"--- shell file menu for \"%s\" ---", path.c_str());
-    NewDbgDumpMenu(menu, 0);
-    NewDbg(L"--- end ---");
 
     // The shell's rename verb would start Explorer's rename in ITS view
     // (invisible when desktop icons are hidden); intercept its command id so
@@ -2312,15 +2279,21 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DragQueryPoint(hdrop, &dropPt);
         float dx = (float)dropPt.x, dy = (float)dropPt.y;
 
+        std::wstring destFolder = self->SourceFolder();
+        int moved = 0;
         UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
         for (UINT i = 0; i < count; i++) {
             WCHAR path[MAX_PATH];
-            if (DragQueryFileW(hdrop, i, path, MAX_PATH)) {
-                std::wstring display = DisplayLabelForPath(path);
-                if (!display.empty())
-                    self->AddIcon(display, path, dx, dy);
+            if (!DragQueryFileW(hdrop, i, path, MAX_PATH)) continue;
+            if (!destFolder.empty()) {
+                if (MoveIntoFolder(path, destFolder)) moved++;
+                continue;
             }
+            std::wstring display = DisplayLabelForPath(path);
+            if (!display.empty())
+                self->AddIcon(display, path, dx, dy);
         }
+        if (moved) self->RefreshFromSource();
         DragFinish(hdrop);
         return 0;
     }
@@ -2925,18 +2898,31 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // Icon → show the real Explorer context menu (Open / Cut / Copy /
         // Delete / Properties …) with our fence-only verb appended.
         if (self && iconHit >= 0) {
+            // The menu runs a nested message loop: a folder watcher refresh
+            // can reorder m_icons while it is open, so every post-menu action
+            // re-locates the entry by path instead of trusting iconHit.
+            const std::wstring shellPath = self->m_icons[iconHit].path;
+            const std::wstring shellName = self->m_icons[iconHit].name;
+            auto indexOfPath = [&](const std::wstring& p) {
+                for (int i = 0; i < (int)self->m_icons.size(); i++)
+                    if (lstrcmpiW(self->m_icons[i].path.c_str(), p.c_str()) == 0)
+                        return i;
+                return -1;
+            };
             int selCount = (int)self->m_selectedPaths.size();
             bool invoked = false, removeChosen = false, renameChosen = false,
                  deleteChosen = false;
-            if (RunShellContextMenu(hwnd, self->m_icons[iconHit].path,
-                                    self->m_icons[iconHit].name, selCount,
+            if (RunShellContextMenu(hwnd, shellPath, shellName, selCount,
                                     self->IsMapped(), pt,
                                     invoked, removeChosen, renameChosen, deleteChosen)) {
                 if (renameChosen) {
                     // Rename right here in the fence instead of letting the
                     // shell rename the desktop/Explorer copy.
-                    self->SelectOnly(iconHit);
-                    self->EnterIconRename(iconHit);
+                    int idx = indexOfPath(shellPath);
+                    if (idx >= 0) {
+                        self->SelectOnly(idx);
+                        self->EnterIconRename(idx);
+                    }
                 } else if (removeChosen) {
                     auto undo = CaptureUndo({ hwnd });
                     if (self->ConfirmRemoveFromZone(selCount)) {
@@ -2944,7 +2930,8 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             auto sel = self->m_selectedPaths;   // erased in place
                             self->RemoveIconsByPath(sel);
                         } else {
-                            eraseIcon(iconHit);
+                            int idx = indexOfPath(shellPath);
+                            if (idx >= 0) eraseIcon(idx);
                         }
                         CommitUndo(L"Retirer de la zone", std::move(undo));
                     }
@@ -2953,9 +2940,10 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 } else if (invoked) {
                     // If the shell command got rid of the file (e.g. Delete),
                     // don't leave a dangling icon behind in the fence.
-                    if (GetFileAttributesW(self->m_icons[iconHit].path.c_str())
-                            == INVALID_FILE_ATTRIBUTES)
-                        eraseIcon(iconHit);
+                    if (GetFileAttributesW(shellPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        int idx = indexOfPath(shellPath);
+                        if (idx >= 0) eraseIcon(idx);
+                    }
                 }
                 return 0;
             }
@@ -2997,7 +2985,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             newMenuPos = (UINT)GetMenuItemCount(menu);
             HRESULT hrQ = spNewCM->QueryContextMenu(menu, newMenuPos,
                     (UINT)kCmdNewFirst, 0x7FFF, CMF_NORMAL);
-            NewDbg(L"QueryContextMenu=0x%08X newMenuPos=%u", (unsigned)hrQ, newMenuPos);
             if (SUCCEEDED(hrQ)) {
                 // The handler fills its submenu lazily on WM_INITMENUPOPUP —
                 // the same message Explorer forwards before showing it.
@@ -3011,10 +2998,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (cm3)      cm3->HandleMenuMsg2(WM_INITMENUPOPUP, (WPARAM)hNewSub, 0, &lr);
                     else if (cm2) cm2->HandleMenuMsg(WM_INITMENUPOPUP, (WPARAM)hNewSub, 0);
                 }
-                NewDbg(L"--- menu tree after New handler (unmapped=%d) ---",
-                       self && self->IsMapped() ? 0 : 1);
-                NewDbgDumpMenu(menu, 0);
-                NewDbg(L"--- end menu tree ---");
                 newMenuAdded = true;
                 s_activeNewCM = spNewCM;
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -3195,8 +3178,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ici.hwnd = hwnd;
                     ici.lpVerb = MAKEINTRESOURCEA(cmd - kCmdNewFirst);
                     ici.nShow = SW_SHOWNORMAL;
-                    HRESULT hrInv = spNewCM->InvokeCommand(&ici);
-                    NewDbg(L"InvokeCommand=0x%08X cmd=%d", (unsigned)hrInv, cmd);
+                    spNewCM->InvokeCommand(&ici);
                     SnapshotFolderNames(targetDir, after);
                     std::wstring newPath;
                     for (const auto& n : after) {
@@ -3205,7 +3187,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             break;
                         }
                     }
-                    NewDbg(L"newPath=\"%s\"", newPath.c_str());
                     if (!newPath.empty()) {
                         if (self->IsMapped()) {
                             // The watcher re-enumerates on its own; refresh
@@ -3254,7 +3235,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             self->m_renameBuf += (wchar_t)wp;
             self->Redraw();
         } else if (self && self->m_renameIcon >= 0 && wp >= 32) {
-            NewDbg(L"CHAR wp=%d", (int)wp);
             if (self->m_iconRenamePristine) {
                 self->m_iconRenameBuf.clear();
                 self->m_iconRenameCaret = 0;
@@ -3289,7 +3269,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 self->Redraw();
             }
         } else if (self && self->m_renameIcon >= 0) {
-            NewDbg(L"KEYDOWN wp=%d", (int)wp);
             auto& buf = self->m_iconRenameBuf;
             auto& caret = self->m_iconRenameCaret;
             // Explorer's rename-box editing: the initial select-all consumes
@@ -3384,8 +3363,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_KILLFOCUS:
         if (self) {
-            NewDbg(L"KILLFOCUS renaming=%d renameIcon=%d search=%d",
-                   self->m_renaming, self->m_renameIcon, self->m_searchFocused);
             if (self->m_renaming)
                 self->ExitRename(false);
             else if (self->m_renameIcon >= 0)

@@ -142,6 +142,10 @@ public:
     static void SetOwner(HWND owner) { s_owner = owner; }
     static HWND Owner() { return s_owner; }
     static const wchar_t* ClassName() { return L"OpenFencesFence"; }
+    /// Drop the app-wide undo history and icon clipboard. Both key off fence
+    /// HWNDs, which Windows can recycle after a zone is deleted or rebuilt
+    /// across an explorer restart; stale entries would target the wrong zone.
+    static void ClearTransientState();
 
 private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);

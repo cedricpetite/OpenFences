@@ -31,9 +31,9 @@ namespace {
 // ── Small utilities ──
 static float DpiScale() {
     HDC h = GetDC(nullptr);
-    int d = GetDeviceCaps(h, LOGPIXELSX);
-    ReleaseDC(nullptr, h);
-    return d / 96.0f;
+    int d = h ? GetDeviceCaps(h, LOGPIXELSX) : 0;
+    if (h) ReleaseDC(nullptr, h);
+    return d > 0 ? d / 96.0f : 1.0f;
 }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -1112,6 +1112,8 @@ int FluentMenu::Run(HWND owner, HMENU menu, POINT ptScreen) {
 // creating a persistent stack of unclosable popups.  Fall back to the classic
 // menu (TrackPopupMenu) instead.
 static LONG s_flRunDepth = 0;
+
+bool FluentMenu::IsRunning() { return s_flRunDepth > 0; }
 
 int FluentMenu::Run(HWND owner, IContextMenu* cm, HMENU menu,
                     const std::wstring& filePath, POINT ptScreen) {

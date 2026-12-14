@@ -27,6 +27,7 @@ public:
     /// Defensive close used by ~FenceWindow: if the active panel belongs to
     /// `fence`, tear it down so it never references a destroyed fence.
     static void CloseActiveFor(const FenceWindow* fence);
+    static bool IsActive() { return s_active != nullptr; }
 
 private:
     explicit SettingsPanel(FenceWindow* fence);

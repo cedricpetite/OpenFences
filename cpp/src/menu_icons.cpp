@@ -148,8 +148,9 @@ static float GlyphDist(MenuGlyph g, float u, float v) {
 
 int MenuGlyphSizePx() {
     HDC h = GetDC(nullptr);
-    int dpi = GetDeviceCaps(h, LOGPIXELSX);
-    ReleaseDC(nullptr, h);
+    int dpi = h ? GetDeviceCaps(h, LOGPIXELSX) : 0;
+    if (h) ReleaseDC(nullptr, h);
+    if (dpi <= 0) dpi = 96;
     return (int)std::ceil(16.0f * (dpi / 96.0f));
 }
 

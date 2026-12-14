@@ -4,6 +4,7 @@
 #include <vector>
 #include <memory>
 #include <cwchar>
+#include <algorithm>
 
 using json = nlohmann::json;
 
@@ -76,7 +77,10 @@ json SaveFence(FenceWindow& f) {
     jf["x"]         = d.x;          // screen coords; the ctor converts to
     jf["y"]         = d.y;          // parent-client on creation
     jf["w"]         = d.w;
-    jf["h"]         = d.h;
+    // Persist the expanded height even while collapsed: the live height is
+    // then just the title pill, and restoring that as the full height would
+    // silently shrink the zone on the next expand.
+    jf["h"]         = f.ExpandedHeight();
     jf["collapsed"] = f.IsCollapsed();
     jf["bg"]        = { app.bg[0], app.bg[1], app.bg[2], app.bg[3] };
     jf["titleColor"]= { app.title[0], app.title[1], app.title[2], app.title[3] };
@@ -128,10 +132,12 @@ void LoadFence(const json& jf) {
     FenceAppearance& app = f->GetRender().Appearance();
     GetColor4(jf, "bg", app.bg);
     GetColor4(jf, "titleColor", app.title);
-    app.titleAlign = jf.value("titleAlign", app.titleAlign);
-    app.displayMode = jf.value("displayMode", app.displayMode);
-    app.titleH     = jf.value("titleH", app.titleH);
-    app.fontSize   = jf.value("fontSize", app.fontSize);
+    // config.json is user-editable: clamp every metric the renderer divides
+    // by or hands to DirectWrite, so a hand-edited 0 can never crash it.
+    app.titleAlign = std::clamp(jf.value("titleAlign", app.titleAlign), 0, 2);
+    app.displayMode = std::clamp(jf.value("displayMode", app.displayMode), 0, 1);
+    app.titleH     = std::clamp(jf.value("titleH", app.titleH), 1.0f, 400.0f);
+    app.fontSize   = std::clamp(jf.value("fontSize", app.fontSize), 1.0f, 512.0f);
     if (jf.contains("fontName") && jf["fontName"].is_string()) {
         std::wstring fn = FromUtf8(jf["fontName"].get<std::string>());
         if (!fn.empty())
@@ -142,7 +148,8 @@ void LoadFence(const json& jf) {
     fd.sourceFolder = FromUtf8(jf.value("source", std::string()));
 
     if (jf.contains("sortCol"))
-        f->SetSortPreset(jf.value("sortCol", 0), jf.value("sortAsc", true));
+        f->SetSortPreset(std::clamp(jf.value("sortCol", 0), 0, 3),
+                         jf.value("sortAsc", true));
 
     if (!fd.sourceFolder.empty()) {
         f->MapToFolder(fd.sourceFolder);
@@ -252,6 +259,13 @@ bool LoadApp() {
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD size = GetFileSize(h, nullptr);
+    // INVALID_FILE_SIZE is also the error sentinel; a real config is tiny,
+    // so anything implausible is treated as unreadable instead of trying to
+    // allocate gigabytes.
+    if (size == INVALID_FILE_SIZE || size > 64u * 1024u * 1024u) {
+        CloseHandle(h);
+        return false;
+    }
     std::vector<char> bytes(size);
     DWORD got = 0;
     BOOL ok = ReadFile(h, bytes.data(), size, &got, nullptr);
@@ -265,7 +279,13 @@ bool LoadApp() {
 
     if (j.contains("fences") && j["fences"].is_array())
         for (const auto& jf : j["fences"]) {
-            try { LoadFence(jf); } catch (const json::exception&) {}
+            size_t before = g_fences.size();
+            try { LoadFence(jf); }
+            catch (const json::exception&) {
+                // A malformed entry must survive the next save: keep its raw
+                // JSON unless LoadFence already parked it as an orphan.
+                if (g_fences.size() == before) g_orphans.push_back(jf);
+            }
         }
 
     // An empty array is a legitimate state (the user deleted every fence) —
