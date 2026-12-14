@@ -16,7 +16,6 @@
 struct FenceData {
     std::wstring id, title;
     int x, y, w, h;
-    bool visible = true;
     std::wstring sourceFolder;
     int sortCol = 0;        // 0=Name, 1=DateModified, 2=Size, 3=Type
     bool sortAsc = true;
@@ -100,7 +99,6 @@ public:
     // switching between grid (0) and list (1) mode.
     void SaveGridLayout();
     void RestoreGridLayout();
-    void FitToListHeight();     // resize window to show all icons in list mode
 
     // Folder mapping: replace fence contents with the files inside a folder,
     // and watch it for live updates.

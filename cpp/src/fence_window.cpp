@@ -94,6 +94,7 @@ typedef DPI_AWARENESS_CONTEXT (WINAPI *SetThreadDpiCtxT)(DPI_AWARENESS_CONTEXT);
 static DPI_AWARENESS_CONTEXT AdoptHostAwareness(HWND host) {
     if (!host) return nullptr;
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return nullptr;
     auto getCtx = (GetWinDpiCtxT)(void*)GetProcAddress(u32, "GetWindowDpiAwarenessContext");
     auto setCtx = (SetThreadDpiCtxT)(void*)GetProcAddress(u32, "SetThreadDpiAwarenessContext");
     if (!getCtx || !setCtx) return nullptr;
@@ -104,6 +105,7 @@ static DPI_AWARENESS_CONTEXT AdoptHostAwareness(HWND host) {
 static void RestoreAwareness(DPI_AWARENESS_CONTEXT prev) {
     if (!prev) return;
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return;
     auto setCtx = (SetThreadDpiCtxT)(void*)GetProcAddress(u32, "SetThreadDpiAwarenessContext");
     if (setCtx) setCtx(prev);
 }
@@ -304,8 +306,8 @@ static bool CopyIntoFolder(const std::wstring& src, const std::wstring& folder) 
 // Label shown under a dropped icon: the file name, extension stripped for
 // files (folders may legitimately contain dots such as "v1.2").
 static std::wstring DisplayLabelForPath(const std::wstring& path) {
-    wchar_t display[MAX_PATH];
-    wcscpy_s(display, PathFindFileNameW(path.c_str()));
+    wchar_t display[MAX_PATH] = {};
+    wcsncpy_s(display, PathFindFileNameW(path.c_str()), _TRUNCATE);
     DWORD attrs = GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
         PathRemoveExtensionW(display);
@@ -320,7 +322,7 @@ static bool HasShellDropFormat(IDataObject* pDataObj) {
     fmt.cfFormat = CF_HDROP;
     if (pDataObj->QueryGetData(&fmt) == S_OK) return true;
     if (s_cfShellIdList) {
-        fmt.cfFormat = s_cfShellIdList;
+        fmt.cfFormat = (CLIPFORMAT)s_cfShellIdList;
         if (pDataObj->QueryGetData(&fmt) == S_OK) return true;
     }
     return false;
@@ -1076,19 +1078,6 @@ void FenceWindow::ClampListScroll() {
     if (m_listScroll < 0) m_listScroll = 0;
 }
 
-void FenceWindow::FitToListHeight() {
-    if (m_icons.empty()) return;
-    const auto& app = m_render->Appearance();
-    float rowH = app.iconSize * 2.6f;
-    int ct = (int)(ContentTop() + 0.5f);
-    int neededH = ct + (int)(kGridPad + VisibleCount() * rowH + kGridPad + 0.5f);
-    int minH = ct + (int)(40.0f * DpiScale() + 0.5f);
-    neededH = (std::max)(neededH, minH);
-    int w = (int)m_render->Width();
-    SetWindowPos(m_hwnd, nullptr, 0, 0, w, neededH,
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
 void FenceWindow::ApplyAutoHeight() {
     if (!m_autoHeight || !m_hwnd || m_collapsed || m_autoHeightBusy) return;
     const auto& app = m_render->Appearance();
@@ -1594,7 +1583,7 @@ void FenceWindow::CaptureBackdrop() {
 }
 
 FenceData FenceWindow::GetData() const {
-    return { m_id, m_title, m_x, m_y, (int)m_render->Width(), (int)m_render->Height(), true, m_sourceFolder, m_sortColumn, m_sortAscending, m_autoSort, m_autoHeight };
+    return { m_id, m_title, m_x, m_y, (int)m_render->Width(), (int)m_render->Height(), m_sourceFolder, m_sortColumn, m_sortAscending, m_autoSort, m_autoHeight };
 }
 
 // ── Sort ──
@@ -1812,12 +1801,15 @@ void FenceWindow::StartSourceWatch() {
         FindCloseChangeNotification(change);
         return;
     }
-    auto* ctx = new (std::nothrow) SourceWatchCtx{ m_hwnd, stop, change };
+    auto* ctx = new (std::nothrow) SourceWatchCtx;
     if (!ctx) {
         CloseHandle(stop);
         FindCloseChangeNotification(change);
         return;
     }
+    ctx->hwnd = m_hwnd;
+    ctx->stop = stop;
+    ctx->change = change;
     m_changeThread = CreateThread(nullptr, 0, ChangeThreadProc, ctx, 0, nullptr);
     if (!m_changeThread) {
         // The thread never started: reclaim what we just allocated.
@@ -2994,8 +2986,9 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (self && self->IsMapped())
             SHParseDisplayName(self->m_sourceFolder.c_str(), nullptr,
                                &pidlNewFolder, 0, nullptr);
-        else
-            SHGetSpecialFolderLocation(nullptr, CSIDL_DESKTOP, &pidlNewFolder);
+        else if (FAILED(SHGetSpecialFolderLocation(nullptr, CSIDL_DESKTOP,
+                                                   &pidlNewFolder)))
+            pidlNewFolder = nullptr;
         CComPtr<IContextMenu> spNewCM;
         UINT newMenuPos = 0;
         bool newMenuAdded = false;

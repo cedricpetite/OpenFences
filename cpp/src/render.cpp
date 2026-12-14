@@ -11,14 +11,19 @@
 #include <wchar.h>
 
 RenderContext::RenderContext(UINT w, UINT h) : m_width(w), m_height(h) {
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&m_d2dFactory));
-    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&m_wicFactory));
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-        (IUnknown**)&m_dwFactory);
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                IID_PPV_ARGS(&m_d2dFactory))))
+        return;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_wicFactory))))
+        return;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                  (IUnknown**)&m_dwFactory)))
+        return;
 
-    m_wicFactory->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA,
-        WICBitmapCacheOnLoad, &m_wicBitmap);
+    if (FAILED(m_wicFactory->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA,
+                                          WICBitmapCacheOnLoad, &m_wicBitmap)))
+        return;
 
     // Real screen DPI — only used to scale the appearance metrics below.
     // The render target itself runs at 96 DPI so that 1 DIP == 1 physical
@@ -931,11 +936,11 @@ bool RenderContext::DrawFence(const std::wstring& title,
                     D2D1_ROUNDED_RECT plate{{cx + 1, clipTop + 1,
                                              cx + cellW - 1, clipTop + clipH - 1},
                                             cellR, cellR};
-                    CComPtr<ID2D1SolidColorBrush> fb, eb;
-                    ctx.CreateSolidColorBrush(D2D1::ColorF(cr, cg, cb, fillA), &fb);
-                    ctx.CreateSolidColorBrush(D2D1::ColorF(cr, cg, cb, edgeA), &eb);
-                    if (fb) ctx.FillRoundedRectangle(plate, fb.p);
-                    if (eb) ctx.DrawRoundedRectangle(plate, eb.p, 1.0f);
+                    CComPtr<ID2D1SolidColorBrush> fillB, edgeB;
+                    ctx.CreateSolidColorBrush(D2D1::ColorF(cr, cg, cb, fillA), &fillB);
+                    ctx.CreateSolidColorBrush(D2D1::ColorF(cr, cg, cb, edgeA), &edgeB);
+                    if (fillB) ctx.FillRoundedRectangle(plate, fillB.p);
+                    if (edgeB) ctx.DrawRoundedRectangle(plate, edgeB.p, 1.0f);
                 }
 
                 // Icon: vertically centered in the visible portion of the row
@@ -1207,6 +1212,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
 }
 
 bool RenderContext::Resize(UINT w, UINT h) {
+    if (!m_wicFactory || !m_d2dFactory) return false;
     m_iconCache.clear();
     // Backdrop belongs to the old render target / old size; FenceWindow
     // re-captures it right after the resize settles.
@@ -1222,8 +1228,9 @@ bool RenderContext::Resize(UINT w, UINT h) {
     m_wicBitmap.Release();
 
     m_width = w; m_height = h;
-    m_wicFactory->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA,
-        WICBitmapCacheOnLoad, &m_wicBitmap);
+    if (FAILED(m_wicFactory->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA,
+                                          WICBitmapCacheOnLoad, &m_wicBitmap)))
+        return false;
 
     D2D1_RENDER_TARGET_PROPERTIES rt = {};
     rt.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
@@ -1246,6 +1253,7 @@ bool RenderContext::Resize(UINT w, UINT h) {
 
 bool RenderContext::CopyWicToDib() {
     CComPtr<IWICBitmapLock> lock;
+    if (!m_wicBitmap) return false;
     if (FAILED(m_wicBitmap->Lock(nullptr, WICBitmapLockRead, &lock)) || !lock)
         return false;
     UINT bufSize = 0; BYTE* src = nullptr;

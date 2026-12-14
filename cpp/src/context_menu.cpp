@@ -529,14 +529,14 @@ void MenuPopup::Layout() {
     // Row geometry in content space (the popup scrolls when height-clamped).
     rowY.clear(); rowH.clear();
     rowY.reserve(items->size()); rowH.reserve(items->size());
-    float y = mt.padV * s;
+    float rowTopAcc = mt.padV * s;
     for (const auto& it : *items) {
-        rowY.push_back(y);
+        rowY.push_back(rowTopAcc);
         float rh = (it.sep ? mt.sepH : mt.rowH) * s;
         rowH.push_back(rh);
-        y += rh;
+        rowTopAcc += rh;
     }
-    contentH = (int)std::ceil(y + mt.padV * s);
+    contentH = (int)std::ceil(rowTopAcc + mt.padV * s);
     scroll = 0;
 }
 

@@ -429,9 +429,9 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (it != g_fences.end()) {
             // Deleting a fence cannot be undone: confirm first, naming the
             // fence so a mis-click on the wrong zone is obvious.
-            std::wstring msg = L"Supprimer la zone \"" + (*it)->GetData().title +
-                               L"\" ?\n\nCette action est irréversible.";
-            if (MessageBoxW(g_owner, msg.c_str(), L"openFences",
+            std::wstring text = L"Supprimer la zone \"" + (*it)->GetData().title +
+                                L"\" ?\n\nCette action est irréversible.";
+            if (MessageBoxW(g_owner, text.c_str(), L"openFences",
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
                 g_fences.erase(it);
                 Config::MarkDirty();
@@ -452,7 +452,7 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ── Entry ──
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int) {
     // 第二个实例会把围栏重复绘制在同一桌面上；命名互斥体保证只有一个实例
     // （进程崩溃时系统自动释放，不会留下死锁）。
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"openFences_SingleInstance");
