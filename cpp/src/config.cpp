@@ -1,0 +1,328 @@
+#include "config.h"
+#include "fence_window.h"
+#include <nlohmann/json.hpp>
+#include <vector>
+#include <memory>
+#include <cwchar>
+
+using json = nlohmann::json;
+
+// App state owned by main.cpp — serialized here on save, rebuilt on load.
+extern std::vector<std::unique_ptr<FenceWindow>> g_fences;
+extern bool g_allHidden;
+
+namespace {
+
+// Entries that could not be rebuilt this session (the desktop host was not
+// available, or the geometry was degenerate). They are written back verbatim
+// by SaveNow so a failed load can never silently erase a saved fence.
+json g_orphans = json::array();
+
+// App-wide alignment grid for fence moves (96-DPI design pixels, 0 = off).
+int g_snapGrid = 20;
+
+// Full path of the running executable. Grows the buffer until the API stops
+// truncating: MAX_PATH is not a real limit on modern Windows, and a truncated
+// path would point the settings file at the wrong directory.
+std::wstring ExePath() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            return buf;
+        }
+        if (buf.size() >= 32768) return {};   // the API cannot return more
+        buf.resize(buf.size() * 2);
+    }
+}
+
+// nlohmann stores narrow strings as UTF-8; the app works in UTF-16.
+std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
+                                nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
+                        s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring FromUtf8(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(),
+                                nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(),
+                        w.data(), n);
+    return w;
+}
+
+// Copy a JSON array of 4 numbers into an rgba float[4]; untouched when the
+// value is missing or malformed (keeps the design default).
+void GetColor4(const json& j, const char* key, float out[4]) {
+    if (!j.contains(key) || !j[key].is_array() || j[key].size() != 4) return;
+    for (int i = 0; i < 4; i++)
+        if (j[key][i].is_number()) out[i] = j[key][i].get<float>();
+}
+
+json SaveFence(FenceWindow& f) {
+    FenceData d = f.GetData();
+    const FenceAppearance& app = f.GetRender().Appearance();
+    json jf;
+    jf["id"]        = ToUtf8(d.id);
+    jf["title"]     = ToUtf8(d.title);
+    jf["x"]         = d.x;          // screen coords; the ctor converts to
+    jf["y"]         = d.y;          // parent-client on creation
+    jf["w"]         = d.w;
+    jf["h"]         = d.h;
+    jf["collapsed"] = f.IsCollapsed();
+    jf["bg"]        = { app.bg[0], app.bg[1], app.bg[2], app.bg[3] };
+    jf["titleColor"]= { app.title[0], app.title[1], app.title[2], app.title[3] };
+    jf["titleAlign"]= app.titleAlign;
+    jf["displayMode"]= app.displayMode;
+    jf["source"]    = ToUtf8(d.sourceFolder);
+    jf["sortCol"]   = d.sortCol;
+    jf["sortAsc"]   = d.sortAsc;
+    jf["autoSort"]  = d.autoSort;
+    jf["autoHeight"]= d.autoHeight;
+    jf["titleH"]    = app.titleH;   // physical px (appearance is pre-scaled)
+    jf["fontSize"]  = app.fontSize;
+    jf["fontName"]  = ToUtf8(app.fontName);
+    json icons = json::array();
+    for (const IconEntry& e : f.Icons()) {
+        icons.push_back({
+            { "name", ToUtf8(e.name) },
+            { "path", ToUtf8(e.path) },
+            { "x", e.x }, { "y", e.y },
+        });
+    }
+    jf["icons"] = std::move(icons);
+    return jf;
+}
+
+void LoadFence(const json& jf) {
+    if (!jf.is_object()) return;
+    FenceData fd;
+    fd.id    = FromUtf8(jf.value("id", std::string()));
+    fd.title = FromUtf8(jf.value("title", std::string()));
+    fd.x     = jf.value("x", 0);
+    fd.y     = jf.value("y", 0);
+    fd.w     = jf.value("w", 0);
+    fd.h     = jf.value("h", 0);
+    fd.autoSort = jf.value("autoSort", false);
+    fd.autoHeight = jf.value("autoHeight", false);
+    if (fd.w < 40 || fd.h < 20) {         // degenerate entry — keep the raw
+        g_orphans.push_back(jf);          // JSON so a save cannot erase it
+        return;
+    }
+
+    auto f = std::make_unique<FenceWindow>(fd);
+    if (!f->Hwnd()) {                     // no desktop host right now
+        g_orphans.push_back(jf);
+        return;
+    }
+
+    // Appearance: restore exactly the fields the settings panel edits.
+    FenceAppearance& app = f->GetRender().Appearance();
+    GetColor4(jf, "bg", app.bg);
+    GetColor4(jf, "titleColor", app.title);
+    app.titleAlign = jf.value("titleAlign", app.titleAlign);
+    app.displayMode = jf.value("displayMode", app.displayMode);
+    app.titleH     = jf.value("titleH", app.titleH);
+    app.fontSize   = jf.value("fontSize", app.fontSize);
+    if (jf.contains("fontName") && jf["fontName"].is_string()) {
+        std::wstring fn = FromUtf8(jf["fontName"].get<std::string>());
+        if (!fn.empty())
+            wcscpy_s(app.fontName, _countof(app.fontName), fn.c_str());
+    }
+    f->GetRender().RebuildStyles();
+
+    fd.sourceFolder = FromUtf8(jf.value("source", std::string()));
+
+    if (jf.contains("sortCol"))
+        f->SetSortPreset(jf.value("sortCol", 0), jf.value("sortAsc", true));
+
+    if (!fd.sourceFolder.empty()) {
+        f->MapToFolder(fd.sourceFolder);
+    } else {
+        // Icons: restore positions as saved, then re-snap onto the current grid
+        // (a no-op unless the desktop icon size changed between sessions).
+        std::vector<IconEntry> icons;
+        if (jf.contains("icons") && jf["icons"].is_array()) {
+            icons.reserve(jf["icons"].size());
+            for (const auto& ji : jf["icons"]) {
+                if (!ji.is_object()) continue;
+                IconEntry e;
+                e.name = FromUtf8(ji.value("name", std::string()));
+                e.path = FromUtf8(ji.value("path", std::string()));
+                e.x = ji.value("x", 0.0f);
+                e.y = ji.value("y", 0.0f);
+                if (e.path.empty()) continue;
+                icons.push_back(std::move(e));
+            }
+        }
+        f->SetIcons(icons);
+        f->RelayoutIcons();
+    }
+
+    // Collapse LAST: while expanded the window still has its saved height,
+    // so ToggleCollapse remembers the right m_expandedH.
+    if (jf.value("collapsed", false)) f->ToggleCollapse();
+
+    g_fences.push_back(std::move(f));
+}
+
+} // namespace
+
+namespace Config {
+
+const std::wstring& Path() {
+    static const std::wstring p = [] {
+        // Portable layout: the settings live next to the executable, so the
+        // app can be moved (or carried on a USB stick) together with its
+        // configuration. An existing file is read; otherwise SaveNow creates
+        // it on the first save.
+        std::wstring exe = ExePath();
+        std::wstring dir;
+        if (!exe.empty()) {
+            size_t slash = exe.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) dir = exe.substr(0, slash);
+        }
+        if (dir.empty()) {
+            // Cannot happen in a healthy process; fall back to the working
+            // directory rather than writing to the drive root.
+            wchar_t cwd[MAX_PATH] = {};
+            if (GetCurrentDirectoryW(MAX_PATH, cwd)) dir = cwd;
+        }
+        return dir.empty() ? std::wstring(L"config.json")
+                           : dir + L"\\config.json";
+    }();
+    return p;
+}
+
+bool SaveNow() {
+    json j;
+    j["version"]  = 1;
+    j["hideAll"]  = g_allHidden;
+    j["snapGrid"] = g_snapGrid;
+    json fences = json::array();
+    for (const auto& f : g_fences)
+        fences.push_back(SaveFence(*f));
+    // Entries that could not be rebuilt this session are carried over
+    // untouched: a fence that fails to load must never be dropped from disk.
+    for (const auto& jo : g_orphans)
+        fences.push_back(jo);
+    j["fences"] = std::move(fences);
+    // Indented on purpose: the tray menu invites users to open this file.
+    std::string txt = j.dump(2);
+
+    // Atomic replace next to the exe: write .tmp, then rename over the real
+    // file (the exe directory always exists, so no directory creation).
+    std::wstring path = Path();
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, txt.data(), (DWORD)txt.size(), &written, nullptr);
+    CloseHandle(h);
+    if (!ok || written != (DWORD)txt.size()) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+void MarkDirty() {
+    HWND owner = FenceWindow::Owner();
+    if (!owner) return;
+    // Same-ID SetTimer restarts the countdown — a burst of changes (a drag
+    // fires dozens) collapses into one write once things go quiet.
+    SetTimer(owner, 3, 800, nullptr);
+}
+
+bool LoadApp() {
+    HANDLE h = CreateFileW(Path().c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD size = GetFileSize(h, nullptr);
+    std::vector<char> bytes(size);
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, bytes.data(), size, &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got != size) return false;
+
+    // allow_exceptions=false: a corrupt file degrades to "no config", and
+    // the caller falls back to the defaults instead of failing to start.
+    json j = json::parse(bytes.begin(), bytes.end(), nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return false;
+
+    if (j.contains("fences") && j["fences"].is_array())
+        for (const auto& jf : j["fences"]) {
+            try { LoadFence(jf); } catch (const json::exception&) {}
+        }
+
+    // An empty array is a legitimate state (the user deleted every fence) —
+    // only a MISSING file triggers the defaults, so honor it.
+    try { g_allHidden = j.value("hideAll", false); } catch (const json::exception&) {}
+    try { g_snapGrid = j.value("snapGrid", g_snapGrid); } catch (const json::exception&) {}
+    if (g_allHidden)
+        for (auto& f : g_fences) f->Hide();
+    return true;
+}
+
+int SnapGrid() { return g_snapGrid; }
+
+void SetSnapGrid(int designPx) {
+    if (designPx < 0) designPx = 0;
+    if (designPx == g_snapGrid) return;
+    g_snapGrid = designPx;
+    MarkDirty();
+}
+
+bool AutoStartEnabled() {
+    wchar_t stored[1024] = {};
+    DWORD cb = sizeof(stored);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            L"openFences", RRF_RT_REG_SZ, nullptr, stored, &cb) != ERROR_SUCCESS)
+        return false;
+    // The app is portable: if it has been moved since the entry was written,
+    // the command still points at the old location, and logon would start
+    // nothing while the menu showed a check mark. Heal the value in place.
+    std::wstring want = L"\"" + ExePath() + L"\"";
+    if (_wcsicmp(stored, want.c_str()) != 0)
+        SetAutoStart(true);
+    return true;
+}
+
+void SetAutoStart(bool enable) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return;
+    if (enable) {
+        std::wstring exe = ExePath();
+        if (exe.empty()) {
+            RegCloseKey(key);
+            return;
+        }
+        // Quote the path — it may contain spaces (C:\Program Files\…).
+        std::wstring cmd = std::wstring(L"\"") + exe + L"\"";
+        RegSetValueExW(key, L"openFences", 0, REG_SZ,
+            (const BYTE*)cmd.c_str(),
+            (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(key, L"openFences");   // absent = disabled
+    }
+    RegCloseKey(key);
+}
+
+} // namespace Config

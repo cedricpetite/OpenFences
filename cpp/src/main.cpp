@@ -1,0 +1,494 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <commctrl.h>
+#include "render.h"
+#include "fence_window.h"
+#include "context_menu.h"
+#include "menu_icons.h"
+#include "config.h"
+#include "resource.h"
+#include <vector>
+#include <memory>
+#include <algorithm>
+
+// Not file-static: config.cpp serializes / rebuilds them (see Config::SaveNow
+// / Config::LoadApp).
+std::vector<std::unique_ptr<FenceWindow>> g_fences;
+static HWND g_owner = nullptr;
+static UINT g_taskbarCreated = 0;   // broadcast when explorer (re)starts
+
+// ── DPI 感知 ──
+// Without this, Windows virtualizes the process at 96 DPI on scaled displays
+// and bitmap-upscales every window we present — the classic cause of blurry
+// icons/text at 125%/150% scaling. Must run before any window is created.
+//
+// Prefer Per-Monitor V2: that is the awareness context explorer's Progman
+// runs with, and CreateWindowExW refuses to create a WS_CHILD whose context
+// differs from the parent's — fence windows are Progman children, so we must
+// match it. (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4.)
+static void EnableDpiAwareness() {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef BOOL (WINAPI* SetCtxT)(HANDLE);
+        auto setCtx = (SetCtxT)(void*)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (setCtx && setCtx((HANDLE)-4 /* PER_MONITOR_AWARE_V2 */)) return;
+    }
+    HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    if (shcore) {
+        typedef HRESULT (WINAPI* SetDpiAwarenessT)(int);
+        auto setAwareness = (SetDpiAwarenessT)(void*)GetProcAddress(shcore, "SetProcessDpiAwareness");
+        HRESULT hr = setAwareness ? setAwareness(2 /* PROCESS_SYSTEM_DPI_AWARE */) : E_FAIL;
+        FreeLibrary(shcore);
+        if (SUCCEEDED(hr)) return;
+    }
+    SetProcessDPIAware();
+}
+
+// ── 桌面图标约束 ──
+// LVM_* message constants come from <commctrl.h>
+
+HWND FindDesktopLV() {
+    // DesktopHost finds the icon list through Progman or through the WorkerW
+    // that actually hosts SHELLDLL_DefView (wallpaper slideshows move it) and
+    // falls back to Progman when the icons are disabled. Keep a single
+    // discovery path so toggling/parking never targets a stale window.
+    HWND host = FenceWindow::DesktopHost();
+    wchar_t cls[64] = {};
+    if (host && GetClassNameW(host, cls, 64) && wcscmp(cls, L"SysListView32") == 0)
+        return host;
+    return nullptr;
+}
+
+// Move a fence to a new parent without changing its screen position. Used to
+// park fences on SHELLDLL_DefView while their usual parent (SysListView32) is
+// hidden — see ToggleDesktopIcons. SetParent across the process boundary to
+// explorer-owned parents is supported (the fences already cross it at birth),
+// but only for windows that are children; a popup-fallback fence is left alone.
+// HWND_TOP keeps the fence above its new siblings, matching the way fences
+// sit above the desktop icons under the listview.
+static void ReparentFence(HWND fence, HWND newParent) {
+    if (!fence || !IsWindow(fence) || !newParent) return;
+    if (!(GetWindowLongW(fence, GWL_STYLE) & WS_CHILD)) return;
+    if (GetParent(fence) == newParent) return;
+    RECT rc;
+    if (!GetWindowRect(fence, &rc)) return;
+    if (!SetParent(fence, newParent)) return;
+    POINT p{ rc.left, rc.top };
+    ScreenToClient(newParent, &p);
+    SetWindowPos(fence, HWND_TOP, p.x, p.y, rc.right - rc.left, rc.bottom - rc.top,
+                 SWP_NOACTIVATE);
+}
+
+// ── 托盘 ──
+#define WM_TRAYICON (WM_APP + 1)
+
+void AddTrayIcon(HWND hwnd) {
+    NOTIFYICONDATAW nid = { sizeof(nid) };
+    nid.hWnd = hwnd; nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP));
+    if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"openFences");
+    Shell_NotifyIconW(NIM_ADD, &nid);
+    // Bust the tray icon cache so a rebuilt exe with a new icon is picked up
+    // immediately (Windows keys the cache by executable path).
+    SHChangeNotify(SHCNE_UPDATEIMAGE, SHCNF_DWORD,
+                   (LPVOID)(DWORD_PTR)GetCurrentProcessId(), nullptr);
+}
+
+bool g_allHidden = false;        // extern'd by config.cpp (persisted)
+static bool g_deskHidden = false;
+// Set by WatchDesktopIconVisibility when EXPLORER hid the icon list (desktop
+// right-click → View → Show desktop icons) and the fences were parked on
+// SHELLDLL_DefView to survive it. Distinct from g_deskHidden, which means WE
+// hid the list via ToggleDesktopIcons.
+static bool g_extParked = false;
+
+void ToggleDesktopIcons() {
+    HWND lv = FindDesktopLV();
+    HWND defview = lv ? GetParent(lv) : nullptr;
+    if (!lv || !defview) return;
+    // The fences are children of the icon list, so plainly hiding the list
+    // would hide them too. Instead park them one level up on SHELLDLL_DefView
+    // for as long as the list stays hidden: same desktop tree, same
+    // visibility, same hit-testing — only the icon list itself is gone.
+    if (!g_deskHidden) {
+        for (auto& f : g_fences) ReparentFence(f->Hwnd(), defview);
+        ShowWindow(lv, SW_HIDE);
+        g_deskHidden = true;
+    } else {
+        ShowWindow(lv, SW_SHOW);
+        for (auto& f : g_fences) ReparentFence(f->Hwnd(), lv);
+        g_deskHidden = false;
+    }
+}
+
+// Explorer's own "Show desktop icons" switch (desktop context menu → View)
+// hides SysListView32 from outside our control. The fences are its WS_CHILD
+// windows, so they vanish with it; Win32 gives a child no way to opt out of
+// an ancestor's visibility. Poll for the external hide and park the fences
+// on SHELLDLL_DefView for as long as the list is gone — the same parking
+// ToggleDesktopIcons performs when WE hide the icons — then move them back
+// when the list returns. (If explorer hides DefView as well there is no
+// visible desktop surface left to sit on; the fences simply reappear with
+// the tree, so that case needs no special handling.) Called from the 300ms
+// owner timer-2, which already watches the icon list; IsWindowVisible is a
+// cheap check so the poll costs nothing.
+static void WatchDesktopIconVisibility() {
+    if (g_deskHidden) return;              // our own toggle owns the parking
+    HWND lv = FindDesktopLV();
+    if (!lv) return;
+    bool shown = IsWindowVisible(lv) != FALSE;
+    if (!shown && !g_extParked) {
+        HWND defview = GetParent(lv);
+        if (!defview) return;
+        for (auto& f : g_fences) ReparentFence(f->Hwnd(), defview);
+        g_extParked = true;
+    } else if (shown && g_extParked) {
+        for (auto& f : g_fences) ReparentFence(f->Hwnd(), lv);
+        g_extParked = false;
+    }
+}
+
+// Anchor the tray menu on the icon's own rectangle (keyboard invocation via
+// NIN_KEYSELECT, or the shell's WM_CONTEXTMENU). Falls back to the cursor when
+// the shell cannot report the icon position.
+static POINT TrayIconAnchor(HWND hwnd) {
+    NOTIFYICONIDENTIFIER id = { sizeof(id) };
+    id.hWnd = hwnd;
+    id.uID = 1;
+    RECT rc = {};
+    if (SUCCEEDED(Shell_NotifyIconGetRect(&id, &rc)))
+        return POINT{ rc.left, rc.bottom };
+    POINT p = {};
+    GetCursorPos(&p);
+    return p;
+}
+
+void ShowTrayMenu(HWND hwnd, POINT pt) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 100, L"Nouvelle zone");
+    AppendMenuW(menu, MF_STRING, 101, g_allHidden
+        ? L"Afficher toutes les zones"
+        : L"Masquer toutes les zones");
+    AppendMenuW(menu, MF_STRING, 103, g_deskHidden
+        ? L"Afficher les icônes du bureau"
+        : L"Masquer les icônes du bureau");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (Config::AutoStartEnabled() ? MF_CHECKED : 0),
+        112, L"Démarrer avec Windows");
+
+    // Alignment grid for fence moves: three sizes (plus off). The choice is
+    // shared by every fence and persisted in config.json.
+    HMENU gridMenu = CreatePopupMenu();
+    struct GridChoice { int id; int px; const wchar_t* label; };
+    static const GridChoice grids[] = {
+        { 120,  0, L"Désactivée" },
+        { 121, 10, L"Petite (10 px)" },
+        { 122, 20, L"Moyenne (20 px)" },
+        { 123, 40, L"Grande (40 px)" },
+    };
+    for (const auto& g : grids)
+        AppendMenuW(gridMenu, MF_STRING | (Config::SnapGrid() == g.px ? MF_CHECKED : 0),
+            g.id, g.label);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)gridMenu, L"Grille d'alignement");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 102, L"Quitter");
+
+    // Fluent glyph icons, by menu position (0 New Fence, 1 Hide/Show All
+    // Fences, 2 Hide/Show Desktop Icons, 3 separator, 4 Start with Windows,
+    // 5 Alignment Grid, 6 separator, 7 Exit).
+    // The set owns the HBITMAPs until the menu interaction below has fully
+    // returned (MIIM_BITMAP is by reference).
+    GlyphBitmapSet glyphs;
+    {
+        int gsz = MenuGlyphSizePx();
+        auto icon = [&](UINT pos, MenuGlyph g) {
+            HBITMAP b = glyphs.add(g, gsz);
+            if (!b) return;
+            MENUITEMINFOW mii = { sizeof(mii) };
+            mii.fMask = MIIM_BITMAP;
+            mii.hbmpItem = b;
+            SetMenuItemInfoW(menu, pos, TRUE, &mii);
+        };
+        icon(0, MenuGlyph::Plus);
+        icon(1, g_allHidden ? MenuGlyph::Eye : MenuGlyph::EyeOff);
+        icon(2, MenuGlyph::Grid);
+        icon(4, MenuGlyph::Rocket);
+        icon(7, MenuGlyph::Power);
+    }
+
+    SetForegroundWindow(hwnd);
+    // Prefer the Win11 Fluent rendering; fall back to the classic menu only
+    // if it could not be built (-1). The Fluent loop swallows the click that
+    // dismisses the menu — exactly right over the desktop, where a leaked
+    // press would start a selection band or icon drag.
+    int cmd = FluentMenu::Run(hwnd, menu, pt);
+    if (cmd < 0)
+        cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == 100) {
+        HDC hdc = GetDC(nullptr);
+        float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
+        ReleaseDC(nullptr, hdc);
+        FenceData fd{ L"f" + std::to_wstring(g_fences.size()+1),
+                      L"Nouvelle zone",
+                      (int)(100*s), (int)(100*s), (int)(300*s), (int)(220*s) };
+        g_fences.push_back(std::make_unique<FenceWindow>(fd));
+        if (g_deskHidden || g_extParked) {
+            // It was created under the hidden icon list; park it with the rest.
+            HWND lv = FindDesktopLV();
+            if (lv) ReparentFence(g_fences.back()->Hwnd(), GetParent(lv));
+        }
+        Config::MarkDirty();
+    } else if (cmd == 101) {
+        g_allHidden = !g_allHidden;
+        for (auto& f : g_fences) {
+            if (g_allHidden) f->Hide(); else f->Show();
+        }
+        Config::MarkDirty();
+    } else if (cmd == 103) {
+        ToggleDesktopIcons();
+    } else if (cmd == 112) {
+        Config::SetAutoStart(!Config::AutoStartEnabled());
+    } else if (cmd >= 120 && cmd <= 123) {
+        static const int px[] = { 0, 10, 20, 40 };
+        Config::SetSnapGrid(px[cmd - 120]);
+    } else if (cmd == 102) {
+        Config::SaveNow();   // do not ride on the debounce for a real exit
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        PostQuitMessage(0);
+    }
+}
+
+// An explorer restart tears down the desktop tree, taking our child fences
+// with it. Salvage their state from the (now dead) objects and recreate
+// them; the constructor re-discovers the fresh desktop host on its own.
+static void RebuildFences() {
+    // The fences are recreated under the fresh icon list; drop the parked
+    // state (the watcher re-parks on the next tick if explorer still hides
+    // the list).
+    g_extParked = false;
+    struct Saved {
+        FenceData data;
+        std::vector<IconEntry> icons;
+        bool collapsed;
+        FenceAppearance app;   // colors, font, title height, display mode…
+        int expandedH;         // full height while collapsed
+    };
+    std::vector<Saved> saved;
+    saved.reserve(g_fences.size());
+    for (auto& f : g_fences)
+        saved.push_back({ f->GetData(), f->Icons(), f->IsCollapsed(),
+                          f->GetRender().Appearance(), f->ExpandedHeight() });
+    g_fences.clear();   // dtors see the dead HWNDs and skip DestroyWindow
+    for (auto& s : saved) {
+        auto f = std::make_unique<FenceWindow>(s.data);
+        // The appearance lives only in the live render context: carry it
+        // over, or the rebuilt fence would silently reset to the defaults
+        // and the next save would persist them over the user's settings.
+        f->GetRender().Appearance() = s.app;
+        f->GetRender().RebuildStyles();
+        if (!s.data.sourceFolder.empty()) {
+            f->SetSortPreset(s.data.sortCol, s.data.sortAsc);
+            f->MapToFolder(s.data.sourceFolder);
+        } else
+            f->SetIcons(s.icons);
+        if (s.collapsed) {
+            // GetData() saved the collapsed pill height: restore the full
+            // height first so expanding later returns to the real size.
+            if (s.expandedH > 0)
+                SetWindowPos(f->Hwnd(), nullptr, 0, 0, 0, s.expandedH,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            f->ToggleCollapse();
+        }
+        if (g_allHidden) f->Hide();
+        g_fences.push_back(std::move(f));
+    }
+    // The fresh desktop came back with its icons visible; if the user had
+    // them hidden, re-hide them (and park the fences on SHELLDLL_DefView
+    // again, exactly like ToggleDesktopIcons does).
+    if (g_deskHidden) {
+        HWND lv = FindDesktopLV();
+        HWND defview = lv ? GetParent(lv) : nullptr;
+        if (lv && defview) {
+            for (auto& f : g_fences) ReparentFence(f->Hwnd(), defview);
+            ShowWindow(lv, SW_HIDE);
+        } else {
+            g_deskHidden = false;   // no icon list right now; drop stale state
+        }
+    }
+}
+
+LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == g_taskbarCreated && g_taskbarCreated) { RebuildFences(); return 0; }
+    switch (msg) {
+    case WM_CREATE: AddTrayIcon(hwnd); return 0;
+    case WM_TRAYICON: {
+        // Right click, the shell's context-menu message, and the keyboard
+        // selection notifications all open the menu; only the anchor differs
+        // (cursor vs. the icon's own rectangle).
+        UINT ev = LOWORD(lp);
+        if (ev == WM_RBUTTONUP) {
+            POINT pt = {};
+            GetCursorPos(&pt);
+            ShowTrayMenu(hwnd, pt);
+        } else if (ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == NIN_KEYSELECT) {
+            ShowTrayMenu(hwnd, TrayIconAnchor(hwnd));
+        }
+        return 0;
+    }
+    case WM_HOTKEY:
+        if (wp == 1) ToggleDesktopIcons();
+        return 0;
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        // Resolution / personalization broadcasts only reach top-level
+        // windows; the fences are children of explorer's desktop tree, so
+        // fan out here. Each fence debounces the actual re-capture on its
+        // own timer-2 — without this the frosted glass keeps showing stale
+        // wallpaper pixels after a resolution switch.
+        for (auto& f : g_fences) f->ScheduleBackdropRefresh();
+        return 0;
+    case WM_TIMER:
+        if (wp == 2) {   // desktop icon-size watcher
+            // Keep fences alive across explorer's own icon hide/show.
+            WatchDesktopIconVisibility();
+            // One live measurement per tick, shared by all fences (the query
+            // opens explorer's process — not worth repeating per fence).
+            int px = QueryDesktopIconSizePx();
+            for (auto& f : g_fences) {
+                // A fence born while the desktop was missing (explorer still
+                // starting) is a top-level popup; adopt it into the desktop
+                // tree as soon as the icon list exists.
+                f->EnsureHosted();
+                // Display topology changes move the desktop icon list; keep
+                // every fence at its saved screen position.
+                f->RestoreAnchor();
+                if (px > 0) f->SyncDesktopIconSize(px);
+            }
+            return 0;
+        }
+        if (wp == 3) {   // config save debounce (Config::MarkDirty)
+            // SetTimer creates a PERIODIC timer: without this kill it would
+            // keep firing (and rewriting config.json) every 800 ms for the
+            // rest of the session after the first change.
+            KillTimer(hwnd, 3);
+            Config::SaveNow();
+            return 0;
+        }
+        return 0;
+    case WM_FENCE_DELETE: {
+        HWND target = (HWND)wp;
+        auto it = std::find_if(g_fences.begin(), g_fences.end(),
+            [target](auto& f) { return f->Hwnd() == target; });
+        if (it != g_fences.end()) {
+            // Deleting a fence cannot be undone: confirm first, naming the
+            // fence so a mis-click on the wrong zone is obvious.
+            std::wstring msg = L"Supprimer la zone \"" + (*it)->GetData().title +
+                               L"\" ?\n\nCette action est irréversible.";
+            if (MessageBoxW(g_owner, msg.c_str(), L"openFences",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+                g_fences.erase(it);
+                Config::MarkDirty();
+            }
+        }
+        return 0;
+    }
+    case WM_DESTROY:
+        Config::SaveNow();   // safety net; the tray Exit path saves too
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ── Entry ──
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    // 第二个实例会把围栏重复绘制在同一桌面上；命名互斥体保证只有一个实例
+    // （进程崩溃时系统自动释放，不会留下死锁）。
+    HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"openFences_SingleInstance");
+    if (!singleInstance || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+
+    EnableDpiAwareness();
+    ComInit com;
+    InitCommonControls();
+    FenceWindow::RegisterClass(hInst);
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = OwnerWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"OpenFencesOwner";
+    RegisterClassExW(&wc);
+
+    g_owner = CreateWindowExW(0, L"OpenFencesOwner", nullptr, WS_POPUP,
+        0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+
+    FenceWindow::SetOwner(g_owner);
+    RegisterHotKey(g_owner, 1, MOD_CONTROL | MOD_SHIFT, 'H');
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    // Scale default layout to physical pixels (design values are at 96 DPI)
+    HDC hdc = GetDC(nullptr);
+    float s = GetDeviceCaps(hdc, LOGPIXELSX) / 96.0f;
+    ReleaseDC(nullptr, hdc);
+
+    // Restore the persisted layout (fences, icons, appearance). Only a
+    // missing/unreadable config falls back to the three starter fences — an
+    // empty list is a valid saved state (everything deleted).
+    if (!Config::LoadApp()) {
+        FenceData fences[] = {
+            { L"f1", L"Applications",
+              (int)(50*s),  (int)(50*s),  (int)(280*s), (int)(280*s) },
+            { L"f2", L"Documents",
+              (int)(370*s), (int)(50*s),  (int)(280*s), (int)(380*s) },
+            { L"f3", L"Projets",
+              (int)(50*s),  (int)(360*s), (int)(280*s), (int)(220*s) },
+        };
+        for (auto& fd : fences)
+            g_fences.push_back(std::make_unique<FenceWindow>(fd));
+        // The portable layout promises a config file next to the exe: create
+        // it now instead of waiting for the first edit. An EXISTING file that
+        // failed to parse is first kept aside as .bad - it may still be
+        // recoverable by hand, and the save below would destroy it.
+        const std::wstring& cfgPath = Config::Path();
+        if (GetFileAttributesW(cfgPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+            CopyFileW(cfgPath.c_str(), (cfgPath + L".bad").c_str(), FALSE);
+        Config::SaveNow();
+    }
+
+    // If explorer's icons are hidden right now (we restarted, or the user
+    // hid them before launching us), park immediately instead of sitting
+    // invisible under the hidden list until the first timer-2 tick.
+    WatchDesktopIconVisibility();
+
+    // Follow desktop icon zoom live (Ctrl+wheel / View menu): each tick
+    // measures the icon list's live glyph size out of explorer's address
+    // space (the registry value is persisted lazily and lags wheel zoom)
+    // and every fence re-adopts it. Each fence early-outs unless the size
+    // actually changed.
+    SetTimer(g_owner, 2, 300, nullptr);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    g_fences.clear();
+    return 0;
+}

@@ -1,0 +1,23 @@
+# Builds (CMake / MSVC)
+build/
+build-verify/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Binaries and intermediates
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+*.user
+
+# Portable app state next to the exe: never version the user's layout
+config.json
+config.json.tmp
+config.json.bad
+
+/target
