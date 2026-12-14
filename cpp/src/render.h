@@ -201,7 +201,14 @@ private:
     UINT    m_width   = 0, m_height = 0;
     FenceAppearance m_app;
 
-    std::unordered_map<std::wstring, CComPtr<ID2D1Bitmap>> m_iconCache;
+    // A failed shell extraction is cached only briefly: the shell can be busy
+    // or the file locked for a moment, and a permanent negative entry would
+    // keep the glyph blank for the rest of the session.
+    struct CachedIcon {
+        CComPtr<ID2D1Bitmap> bmp;
+        ULONGLONG retryAt = 0;   // failed load: retry once this tick is past
+    };
+    std::unordered_map<std::wstring, CachedIcon> m_iconCache;
 
     // Frosted-glass backdrop: blurred snapshot of the desktop behind the fence
     CComPtr<ID2D1Bitmap>      m_backdropBmp;

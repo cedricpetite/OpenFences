@@ -429,7 +429,11 @@ CComPtr<ID2D1Bitmap> RenderContext::TryLoadIcon(int iconIndex, int imgList,
 
 ID2D1Bitmap* RenderContext::LoadFileIcon(const std::wstring& filePath) {
     auto it = m_iconCache.find(filePath);
-    if (it != m_iconCache.end()) return it->second.p;
+    if (it != m_iconCache.end()) {
+        if (it->second.bmp || GetTickCount64() < it->second.retryAt)
+            return it->second.bmp.p;
+        // Stale failure: fall through and ask the shell again.
+    }
 
     CComPtr<ID2D1Bitmap> d2dIcon;
 
@@ -468,10 +472,13 @@ ID2D1Bitmap* RenderContext::LoadFileIcon(const std::wstring& filePath) {
         }
     }
 
-    // Cache failures too: a path that cannot resolve an icon must not
-    // re-query the shell on every redraw (redraws run at drag frequency).
-    m_iconCache[filePath] = d2dIcon;
-    return d2dIcon.p;
+    // Failures are cached with a short retry delay: re-querying the shell on
+    // every redraw would be far too slow (redraws run at drag frequency), but
+    // a transient failure must not blank the glyph forever.
+    CachedIcon& entry = m_iconCache[filePath];
+    entry.bmp = d2dIcon;
+    entry.retryAt = d2dIcon ? 0 : GetTickCount64() + 2000;
+    return entry.bmp.p;
 }
 
 // ── Frosted-glass backdrop ──

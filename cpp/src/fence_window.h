@@ -216,6 +216,8 @@ private:
     // Recycle-bin delete for the whole selection, confirmation included.
     // Used when the shell's single-item context menu cannot cover it.
     void DeleteSelectedIcons();
+    // Confirmation before dropping entries from the zone (files untouched).
+    bool ConfirmRemoveFromZone(int count);
 
     // Explorer-style icon states. Hover is an index; the selection is a set
     // of paths (keyed, not indexed, so it survives the bring-to-front

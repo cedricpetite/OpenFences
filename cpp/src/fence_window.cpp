@@ -1158,6 +1158,16 @@ void FenceWindow::DeleteSelectedIcons() {
     if (!gone.empty()) RemoveIconsByPath(gone);
 }
 
+bool FenceWindow::ConfirmRemoveFromZone(int count) {
+    std::wstring msg = count > 1
+        ? L"Retirer " + std::to_wstring(count) + L" éléments de cette zone ?"
+        : L"Retirer cet élément de cette zone ?";
+    msg += L"\n\nLes fichiers ne seront pas supprimés.";
+    HWND owner = Owner() ? Owner() : m_hwnd;
+    return MessageBoxW(owner, msg.c_str(), L"openFences",
+                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+}
+
 // ── Marquee (rubber-band) multi-select ──
 
 RECT FenceWindow::MarqueeRect() const {
@@ -1938,7 +1948,7 @@ static const int kCmdSortDesc    = 0x8015;
 // the fence's in-place rename instead of handing it to Explorer).
 static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
                                 const std::wstring& displayName, int selCount,
-                                POINT ptScreen,
+                                bool fileDeleteAllowed, POINT ptScreen,
                                 bool& invoked, bool& removeChosen,
                                 bool& renameChosen, bool& deleteChosen) {
     invoked = removeChosen = renameChosen = deleteChosen = false;
@@ -1983,13 +1993,16 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
         if (renameCmdId && deleteCmdId) break;
     }
 
-    // The shell's delete only knows the clicked file: swap it, in place, for
-    // our selection-wide delete (explicit recycle-bin confirmation). One
-    // "Supprimer" in the menu, no ambiguity about what it covers.
+    // The shell's delete only knows the clicked file. A mapped fence mirrors
+    // a real folder, so swap it in place for our selection-wide delete
+    // (explicit recycle-bin confirmation). An ordinary fence only holds
+    // references: its entries are removed with our own verb, never by
+    // touching the file, so the shell's delete is simply dropped.
     if (deleteCmdId && deletePos >= 0) {
         DeleteMenu(menu, (UINT)deletePos, MF_BYPOSITION);
-        InsertMenuW(menu, (UINT)deletePos, MF_BYPOSITION | MF_STRING,
-                    kCmdDeleteSelection, L"Supprimer");
+        if (fileDeleteAllowed)
+            InsertMenuW(menu, (UINT)deletePos, MF_BYPOSITION | MF_STRING,
+                        kCmdDeleteSelection, L"Supprimer");
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -2691,7 +2704,8 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             bool invoked = false, removeChosen = false, renameChosen = false,
                  deleteChosen = false;
             if (RunShellContextMenu(hwnd, self->m_icons[iconHit].path,
-                                    self->m_icons[iconHit].name, selCount, pt,
+                                    self->m_icons[iconHit].name, selCount,
+                                    self->IsMapped(), pt,
                                     invoked, removeChosen, renameChosen, deleteChosen)) {
                 if (renameChosen) {
                     // Rename right here in the fence instead of letting the
@@ -2699,11 +2713,13 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     self->SelectOnly(iconHit);
                     self->EnterIconRename(iconHit);
                 } else if (removeChosen) {
-                    if (selCount > 1) {
-                        auto sel = self->m_selectedPaths;   // erased in place
-                        self->RemoveIconsByPath(sel);
-                    } else {
-                        eraseIcon(iconHit);
+                    if (self->ConfirmRemoveFromZone(selCount)) {
+                        if (selCount > 1) {
+                            auto sel = self->m_selectedPaths;   // erased in place
+                            self->RemoveIconsByPath(sel);
+                        } else {
+                            eraseIcon(iconHit);
+                        }
                     }
                 } else if (deleteChosen) {
                     self->DeleteSelectedIcons();
@@ -2862,14 +2878,18 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (s_owner)
                     PostMessage(s_owner, WM_FENCE_DELETE, (WPARAM)hwnd, 0);
                 break;
-            case 3:
-                if (self->m_selectedPaths.size() > 1) {
-                    auto sel = self->m_selectedPaths;
-                    self->RemoveIconsByPath(sel);
-                } else {
-                    eraseIcon(iconHit);
+            case 3: {
+                int n = (std::max)(1, (int)self->m_selectedPaths.size());
+                if (self->ConfirmRemoveFromZone(n)) {
+                    if (n > 1) {
+                        auto sel = self->m_selectedPaths;
+                        self->RemoveIconsByPath(sel);
+                    } else {
+                        eraseIcon(iconHit);
+                    }
                 }
                 break;
+            }
             case 4: SettingsPanel::Run(self); break;
             case 5: {
                 CComPtr<IFileOpenDialog> pDlg;
@@ -3074,6 +3094,18 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // Rename the selected entry, Explorer style.
             int idx = self->SelectedIndex();
             if (idx >= 0) self->EnterIconRename(idx);
+        } else if (self && wp == VK_DELETE) {
+            // Delete key = the zone's delete verb, always confirmed: entries
+            // only for a normal fence, real files for a folder-mapped one.
+            if (self->IsMapped()) {
+                self->DeleteSelectedIcons();
+            } else if (!self->m_selectedPaths.empty()) {
+                int n = (int)self->m_selectedPaths.size();
+                if (self->ConfirmRemoveFromZone(n)) {
+                    auto sel = self->m_selectedPaths;
+                    self->RemoveIconsByPath(sel);
+                }
+            }
         } else if (self && !self->m_searchFocused &&
                    (GetKeyState(VK_CONTROL) & 0x8000) &&
                    (wp == 'C' || wp == 'X' || wp == 'V' || wp == 'A')) {
