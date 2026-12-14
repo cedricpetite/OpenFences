@@ -395,6 +395,7 @@ CComPtr<ID2D1Bitmap> RenderContext::MakeBitmapFromPixels(const BYTE* bgra, int w
     // Render target runs at 96 DPI → WIC bitmap DIP size equals its pixel
     // size, so layout math in pixels stays exact.
     wicBmp->SetResolution(96.0f, 96.0f);
+    if (!m_d2dTarget) return nullptr;
     CComPtr<ID2D1Bitmap> d2dIcon;
     if (FAILED(m_d2dTarget->CreateBitmapFromWicBitmap(wicBmp.p, nullptr, &d2dIcon)))
         return nullptr;
@@ -654,6 +655,7 @@ void RenderContext::SetBackdrop(const BYTE* bgrx, int w, int h) {
     if (FAILED(hr) || !wb) return;
     wb->SetResolution(96.0f, 96.0f);
 
+    if (!m_d2dTarget) return;
     CComPtr<ID2D1Bitmap> bmp;
     if (FAILED(m_d2dTarget->CreateBitmapFromWicBitmap(wb.p, nullptr, &bmp)) || !bmp)
         return;
@@ -1272,7 +1274,7 @@ bool RenderContext::Resize(UINT w, UINT h) {
 
 bool RenderContext::CopyWicToDib() {
     CComPtr<IWICBitmapLock> lock;
-    if (!m_wicBitmap) return false;
+    if (!m_wicBitmap || !m_memDC || !m_dib) return false;
     if (FAILED(m_wicBitmap->Lock(nullptr, WICBitmapLockRead, &lock)) || !lock)
         return false;
     UINT bufSize = 0; BYTE* src = nullptr;
@@ -1292,6 +1294,7 @@ bool RenderContext::CopyWicToDib() {
 bool RenderContext::Present(HWND hwnd, int x, int y) {
     if (!CopyWicToDib()) return false;
     HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return false;
     BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     POINT ptDst = { x, y }, ptSrc = { 0, 0 };
     // UpdateLayeredWindow positions a WS_CHILD in its parent's client
