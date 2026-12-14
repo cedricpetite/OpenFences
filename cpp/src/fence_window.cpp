@@ -168,6 +168,91 @@ static struct {
     HWND source = nullptr;
 } s_iconClipboard;
 
+// ── Undo / redo ──
+// Icon-list edits are undoable app-wide: a snapshot of the touched fences is
+// taken just before an action and committed only if the lists really changed.
+// Mapped fences are skipped - their content is the folder listing, and real
+// file operations (move/delete) are not undoable.
+struct IconSnapshot {
+    HWND hwnd = nullptr;
+    std::vector<IconEntry> icons;
+};
+struct UndoRecord {
+    std::wstring label;
+    std::vector<IconSnapshot> before, after;
+};
+static std::vector<UndoRecord> s_undoStack, s_redoStack;
+static std::vector<IconSnapshot> s_pendingDragUndo;   // in-fence drag start state
+static const size_t kUndoLimit = 50;
+
+static FenceWindow* FenceFromHwnd(HWND h) {
+    if (!h || !IsWindow(h)) return nullptr;
+    return (FenceWindow*)GetWindowLongPtr(h, GWLP_USERDATA);
+}
+
+static std::vector<IconSnapshot> CaptureUndo(const std::vector<HWND>& hwnds) {
+    std::vector<IconSnapshot> snaps;
+    snaps.reserve(hwnds.size());
+    for (HWND h : hwnds) {
+        FenceWindow* f = FenceFromHwnd(h);
+        if (!f || f->IsMapped()) continue;
+        snaps.push_back({ h, f->Icons() });
+    }
+    return snaps;
+}
+
+static bool SameIconList(const std::vector<IconEntry>& a,
+                         const std::vector<IconEntry>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (a[i].path != b[i].path || a[i].name != b[i].name ||
+            a[i].x != b[i].x || a[i].y != b[i].y)
+            return false;
+    return true;
+}
+
+static void CommitUndo(const std::wstring& label, std::vector<IconSnapshot> before) {
+    UndoRecord rec;
+    rec.label = label;
+    for (auto& s : before) {
+        FenceWindow* f = FenceFromHwnd(s.hwnd);
+        if (!f || SameIconList(s.icons, f->Icons())) continue;
+        rec.after.push_back({ s.hwnd, f->Icons() });
+        rec.before.push_back(std::move(s));
+    }
+    if (rec.before.empty()) return;
+    s_undoStack.push_back(std::move(rec));
+    if (s_undoStack.size() > kUndoLimit) s_undoStack.erase(s_undoStack.begin());
+    s_redoStack.clear();
+}
+
+static void ApplySnapshots(const std::vector<IconSnapshot>& snaps) {
+    for (const auto& s : snaps) {
+        FenceWindow* f = FenceFromHwnd(s.hwnd);
+        if (!f) continue;
+        f->SetIcons(s.icons);
+        f->RelayoutIcons();
+    }
+}
+
+static void Undo() {
+    if (s_undoStack.empty()) return;
+    UndoRecord rec = std::move(s_undoStack.back());
+    s_undoStack.pop_back();
+    ApplySnapshots(rec.before);
+    s_redoStack.push_back(std::move(rec));
+    Config::MarkDirty();
+}
+
+static void Redo() {
+    if (s_redoStack.empty()) return;
+    UndoRecord rec = std::move(s_redoStack.back());
+    s_redoStack.pop_back();
+    ApplySnapshots(rec.after);
+    s_undoStack.push_back(std::move(rec));
+    Config::MarkDirty();
+}
+
 // Move `src` into `folder` for a folder-mapped fence. Returns false when the
 // file already lives there or the move failed — the caller then falls back to
 // pinning the icon, so a blocked move never swallows the drop silently.
@@ -1136,6 +1221,8 @@ void FenceWindow::SettleDragGroup() {
     // automatic ordering (the redraw below would otherwise paint a stale
     // lifted frame).
     if (moved) AutoSortIfEnabled();
+    if (moved) CommitUndo(L"Déplacer", std::move(s_pendingDragUndo));
+    s_pendingDragUndo.clear();
     Redraw();
 }
 
@@ -1147,11 +1234,21 @@ void FenceWindow::BeginShellDrag() {
             paths.push_back(m_icons[d.idx].path);
     if (paths.empty()) return;
 
+    // One undo record covers the whole gesture: the source removal AND the
+    // target fence's additions. A drop on a mapped fence moves real files,
+    // which cannot be undone, so that case commits nothing.
+    std::vector<HWND> all;
+    all.reserve(s_liveFences.size());
+    for (FenceWindow* f : s_liveFences)
+        if (f->Hwnd()) all.push_back(f->Hwnd());
+    auto undo = CaptureUndo(all);
+
     CComPtr<IDataObject> dataObj;
     dataObj.Attach(new FenceDataObject(paths));
     FenceDropSource* src = new FenceDropSource();
     DWORD effect = DROPEFFECT_MOVE;
     s_lastDropHwnd = nullptr;
+    s_pendingDragUndo.clear();   // the capture settle below is not its own step
     DoDragDrop(dataObj, src, DROPEFFECT_MOVE, &effect);
     src->Release();
 
@@ -1160,6 +1257,9 @@ void FenceWindow::BeginShellDrag() {
     SettleDragGroup();
     if (effect == DROPEFFECT_MOVE && s_lastDropHwnd != m_hwnd)
         RemoveIconsByPath(paths);
+    FenceWindow* target = FenceFromHwnd(s_lastDropHwnd);
+    if (!target || !target->IsMapped())
+        CommitUndo(L"Déplacer", std::move(undo));
 }
 
 void FenceWindow::RemoveIconsByPath(const std::vector<std::wstring>& paths) {
@@ -1205,6 +1305,11 @@ void FenceWindow::CopySelection(bool cut) {
 
 void FenceWindow::PasteClipboard() {
     if (s_iconClipboard.entries.empty()) return;
+    std::vector<HWND> touched{ m_hwnd };
+    if (s_iconClipboard.cut && s_iconClipboard.source &&
+        s_iconClipboard.source != m_hwnd)
+        touched.push_back(s_iconClipboard.source);
+    auto undo = CaptureUndo(touched);
     std::wstring folder = SourceFolder();
     int moved = 0;
     std::vector<std::wstring> pastedFromCut;
@@ -1242,6 +1347,7 @@ void FenceWindow::PasteClipboard() {
         s_iconClipboard.cut = false;
         s_iconClipboard.source = nullptr;
     }
+    CommitUndo(L"Coller", std::move(undo));
 }
 
 void FenceWindow::DeleteSelectedIcons() {
@@ -1898,6 +2004,7 @@ void FenceWindow::ExitIconRename(bool commit) {
         bool typedExt = dot != std::wstring::npos && dot > 0;
         if (!typedExt) newName += m_iconRenameExt;
         if (newName != m_icons[idx].name) {
+            auto undo = CaptureUndo({ m_hwnd });
             // Label-only rename: only the entry's display name changes (the
             // "name" field saved in config.json). The file on disk keeps its
             // own name and path, so nothing outside the fence is touched.
@@ -1908,6 +2015,7 @@ void FenceWindow::ExitIconRename(bool commit) {
             if (SearchActive()) RebuildFilter();
             AutoSortIfEnabled();
             Config::MarkDirty();
+            CommitUndo(L"Renommer", std::move(undo));
         }
     }
     if (!m_renaming && !m_searchFocused) {
@@ -2619,6 +2727,9 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     abs(my - self->m_dragGrabY) < t)
                     return 0;
                 self->m_dragMoved = true;
+                // Remember where the icons sat before the group (and the
+                // bystanders it pushes) started moving.
+                s_pendingDragUndo = CaptureUndo({ hwnd });
                 // Stale overlaps under the lifted group resolve at drag
                 // start — squatters are pushed to the nearest free cells.
                 self->PushGroupOut();
@@ -2835,6 +2946,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     self->SelectOnly(iconHit);
                     self->EnterIconRename(iconHit);
                 } else if (removeChosen) {
+                    auto undo = CaptureUndo({ hwnd });
                     if (self->ConfirmRemoveFromZone(selCount)) {
                         if (selCount > 1) {
                             auto sel = self->m_selectedPaths;   // erased in place
@@ -2842,6 +2954,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         } else {
                             eraseIcon(iconHit);
                         }
+                        CommitUndo(L"Retirer de la zone", std::move(undo));
                     }
                 } else if (deleteChosen) {
                     self->DeleteSelectedIcons();
@@ -3003,6 +3116,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     PostMessage(s_owner, WM_FENCE_DELETE, (WPARAM)hwnd, 0);
                 break;
             case 3: {
+                auto undo = CaptureUndo({ hwnd });
                 int n = (std::max)(1, (int)self->m_selectedPaths.size());
                 if (self->ConfirmRemoveFromZone(n)) {
                     if (n > 1) {
@@ -3011,6 +3125,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     } else {
                         eraseIcon(iconHit);
                     }
+                    CommitUndo(L"Retirer de la zone", std::move(undo));
                 }
                 break;
             }
@@ -3228,10 +3343,12 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (self->IsMapped()) {
                 self->DeleteSelectedIcons();
             } else if (!self->m_selectedPaths.empty()) {
+                auto undo = CaptureUndo({ hwnd });
                 int n = (int)self->m_selectedPaths.size();
                 if (self->ConfirmRemoveFromZone(n)) {
                     auto sel = self->m_selectedPaths;
                     self->RemoveIconsByPath(sel);
+                    CommitUndo(L"Retirer de la zone", std::move(undo));
                 }
             }
         } else if (self && wp == VK_ESCAPE) {
@@ -3244,8 +3361,13 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             self->NavigateIcons((int)wp, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
         } else if (self && !self->m_searchFocused &&
                    (GetKeyState(VK_CONTROL) & 0x8000) &&
-                   (wp == 'C' || wp == 'X' || wp == 'V' || wp == 'A')) {
-            if (wp == 'V') {
+                   (wp == 'C' || wp == 'X' || wp == 'V' || wp == 'A' ||
+                    wp == 'Z' || wp == 'Y')) {
+            if (wp == 'Z') {
+                if (GetKeyState(VK_SHIFT) & 0x8000) Redo(); else Undo();
+            } else if (wp == 'Y') {
+                Redo();
+            } else if (wp == 'V') {
                 self->PasteClipboard();
             } else if (wp == 'A') {
                 // Select all (only the visible entries while a search runs).
