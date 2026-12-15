@@ -21,6 +21,10 @@
 std::vector<std::unique_ptr<FenceWindow>> g_fences;
 static HWND g_owner = nullptr;
 static UINT g_taskbarCreated = 0;   // broadcast when explorer (re)starts
+// Bring-to-front mode: fences are temporarily lifted out of the desktop tree
+// as topmost popups so they stay visible above other applications. Transient
+// by design (never persisted): a second tray click puts them back.
+static bool g_floating = false;
 
 // Physical-pixels-per-DIP factor for the primary display. GetDC can fail in
 // a stressed session; fall back to 96 DPI rather than letting every metric
@@ -97,6 +101,16 @@ static void ReparentFence(HWND fence, HWND newParent) {
 // ── 托盘 ──
 #define WM_TRAYICON (WM_APP + 1)
 
+// True when the next left-button UP belongs to a double click whose first UP
+// already toggled the floating state.
+static bool s_traySwallowUp = false;
+
+static const wchar_t* TrayTipText() {
+    return g_floating
+        ? L"openFences - au premier plan (clic gauche : remettre sur le bureau)"
+        : L"openFences - clic gauche : passer au premier plan";
+}
+
 void AddTrayIcon(HWND hwnd) {
     NOTIFYICONDATAW nid = { sizeof(nid) };
     nid.hWnd = hwnd; nid.uID = 1;
@@ -104,7 +118,7 @@ void AddTrayIcon(HWND hwnd) {
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP));
     if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(nid.szTip, L"openFences");
+    wcscpy_s(nid.szTip, TrayTipText());
     Shell_NotifyIconW(NIM_ADD, &nid);
     // Bust the tray icon cache so a rebuilt exe with a new icon is picked up
     // immediately (Windows keys the cache by executable path).
@@ -175,12 +189,63 @@ static void CreateFence(int x, int y) {
                   L"Nouvelle zone",
                   x, y, (int)(300 * s), (int)(220 * s) };
     g_fences.push_back(std::make_unique<FenceWindow>(fd));
-    if (g_deskHidden || g_extParked) {
+    if (g_floating) {
+        // Created while the other zones are lifted: join them on top instead
+        // of slipping back into the desktop tree.
+        g_fences.back()->DetachToTopLevel();
+    } else if (g_deskHidden || g_extParked) {
         // It was created under the hidden icon list; park it with the rest.
         HWND lv = FindDesktopLV();
         if (lv) ReparentFence(g_fences.back()->Hwnd(), GetParent(lv));
     }
     Config::MarkDirty();
+}
+
+static void UpdateTrayTip() {
+    NOTIFYICONDATAW nid = { sizeof(nid) };
+    nid.hWnd = g_owner; nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    wcscpy_s(nid.szTip, TrayTipText());
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void RebuildFences();
+
+// Left click on the tray icon alternates: lift every fence above the other
+// windows, then put them back into the desktop tree. Right click keeps the
+// menu (its checkbox mirrors the same state).
+//
+// A double click delivers UP + DBLCLK + UP: without swallowing that second
+// UP the two toggles cancel out and the icon looks dead to a fast clicker,
+// so WM_TRAYICON drops the UP that follows a DBLCLK.
+static void BringFencesToFront() {
+    // A nested UI still holds fence objects on its call stack; reparenting
+    // under it could invalidate what it is drawing or iterating.
+    if (FluentMenu::IsRunning() || SettingsPanel::IsActive()) return;
+    g_floating = true;
+    // Detaching shows a hidden fence anyway (SWP_SHOWWINDOW), so keep the
+    // app-wide state coherent rather than silently reviving it later.
+    g_allHidden = false;
+    for (auto& f : g_fences) f->DetachToTopLevel();
+    UpdateTrayTip();
+}
+
+static void SendFencesBack() {
+    if (FluentMenu::IsRunning() || SettingsPanel::IsActive()) return;
+    if (!g_floating) return;
+    g_floating = false;
+    // Recreate the fences as fresh desktop children instead of reparenting
+    // the topmost popups back: that is the exact path used at startup and
+    // after an explorer restart, known to paint correctly. A reparented
+    // layered window can keep a surface the desktop never composites again,
+    // which is indistinguishable from "the zones vanished".
+    RebuildFences();
+    UpdateTrayTip();
+}
+
+static void ToggleFloating() {
+    if (g_floating) SendFencesBack();
+    else            BringFencesToFront();
 }
 
 // Anchor the tray menu on the icon's own rectangle (keyboard invocation via
@@ -204,6 +269,8 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     AppendMenuW(menu, MF_STRING, 101, g_allHidden
         ? L"Afficher toutes les zones"
         : L"Masquer toutes les zones");
+    AppendMenuW(menu, MF_STRING | (g_floating ? MF_CHECKED : 0), 104,
+        L"Zones au premier plan");
     AppendMenuW(menu, MF_STRING, 103, g_deskHidden
         ? L"Afficher les icônes du bureau"
         : L"Masquer les icônes du bureau");
@@ -231,8 +298,8 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     AppendMenuW(menu, MF_STRING, 102, L"Quitter");
 
     // Fluent glyph icons, by menu position (0 New Fence, 1 Hide/Show All
-    // Fences, 2 Hide/Show Desktop Icons, 3 separator, 4 Start with Windows,
-    // 5 Alignment Grid, 6 separator, 7 Exit).
+    // Fences, 2 Bring Zones to Front, 3 Hide/Show Desktop Icons, 4 separator,
+    // 5 Start with Windows, 6 Alignment Grid, 7 separator, 8 Exit).
     // The set owns the HBITMAPs until the menu interaction below has fully
     // returned (MIIM_BITMAP is by reference).
     GlyphBitmapSet glyphs;
@@ -248,9 +315,9 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         };
         icon(0, MenuGlyph::Plus);
         icon(1, g_allHidden ? MenuGlyph::Eye : MenuGlyph::EyeOff);
-        icon(2, MenuGlyph::Grid);
-        icon(4, MenuGlyph::Rocket);
-        icon(7, MenuGlyph::Power);
+        icon(3, MenuGlyph::Grid);
+        icon(5, MenuGlyph::Rocket);
+        icon(8, MenuGlyph::Power);
     }
 
     SetForegroundWindow(hwnd);
@@ -273,6 +340,8 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         Config::MarkDirty();
     } else if (cmd == 103) {
         ToggleDesktopIcons();
+    } else if (cmd == 104) {
+        ToggleFloating();
     } else if (cmd == 112) {
         Config::SetAutoStart(!Config::AutoStartEnabled());
     } else if (cmd >= 120 && cmd <= 123) {
@@ -356,6 +425,10 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Explorer restarted: every tray icon was dropped with it, so put
         // ours back before doing anything else.
         AddTrayIcon(hwnd);
+        // Floating fences are top-level popups: the desktop teardown did not
+        // touch them, so there is nothing to salvage. Rebuilding would drag
+        // them back into the tree the user asked to leave.
+        if (g_floating) return 0;
         // A nested UI (settings panel or Fluent menu) still has a fence
         // object on its call stack; freeing the fences now would leave that
         // frame pointing at destroyed memory. Retry once the UI closes.
@@ -377,8 +450,15 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt = {};
             GetCursorPos(&pt);
             ShowTrayMenu(hwnd, pt);
-        } else if (ev == WM_CONTEXTMENU || ev == NIN_SELECT || ev == NIN_KEYSELECT) {
+        } else if (ev == WM_CONTEXTMENU || ev == NIN_KEYSELECT) {
             ShowTrayMenu(hwnd, TrayIconAnchor(hwnd));
+        } else if (ev == WM_LBUTTONUP || ev == NIN_SELECT) {
+            // The UP closing a double click was already accounted for by the
+            // first UP: toggling again would undo it.
+            if (s_traySwallowUp) s_traySwallowUp = false;
+            else                 ToggleFloating();
+        } else if (ev == WM_LBUTTONDBLCLK) {
+            s_traySwallowUp = true;
         }
         return 0;
     }
@@ -422,6 +502,7 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == 4) {   // explorer-restart rebuild deferred behind a modal UI
+            if (g_floating) { KillTimer(hwnd, 4); return 0; }   // nothing to rebuild
             if (SettingsPanel::IsActive() || FluentMenu::IsRunning()) return 0;
             KillTimer(hwnd, 4);
             RebuildFences();

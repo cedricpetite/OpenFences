@@ -1498,6 +1498,7 @@ void FenceWindow::RestoreAnchor() {
 
 void FenceWindow::EnsureHosted() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    if (m_floating) return;   // deliberately above the desktop: do not re-host
     if (GetWindowLongW(m_hwnd, GWL_STYLE) & WS_CHILD) return;   // already hosted
     // Only the icon list composites our child painting (see DesktopHost);
     // Progman itself never shows anything we parent to it.
@@ -1527,6 +1528,38 @@ void FenceWindow::EnsureHosted() {
     SetWindowPos(m_hwnd, HWND_TOP, p.x, p.y, wr.right - wr.left, wr.bottom - wr.top,
                  SWP_NOACTIVATE);
     // m_x / m_y are screen coordinates and stay valid across the reparent.
+    CaptureBackdrop();
+    Redraw();
+}
+
+void FenceWindow::DetachToTopLevel() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    if (m_floating) {
+        // Already floating: re-assert instead of doing nothing, so a repeated
+        // tray click recovers the zones from behind a newer topmost window
+        // (or from a Win+D minimize) instead of leaving them lost.
+        if (IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        Redraw();
+        return;
+    }
+    RECT wr;
+    if (!GetWindowRect(m_hwnd, &wr)) return;
+
+    LONG_PTR style = GetWindowLongPtrW(m_hwnd, GWL_STYLE);
+    if (style & WS_CHILD) {
+        // Same order as EnsureHosted: switch the style first, then reparent,
+        // so the window is never a WS_CHILD without a parent in between.
+        SetWindowLongPtrW(m_hwnd, GWL_STYLE, (style & ~WS_CHILD) | WS_POPUP);
+        SetParent(m_hwnd, nullptr);
+    }
+    m_floating = true;
+    m_appHidden = false;   // shown by SWP_SHOWWINDOW below
+    SetWindowPos(m_hwnd, HWND_TOPMOST, wr.left, wr.top,
+                 wr.right - wr.left, wr.bottom - wr.top,
+                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    // The frosted glass now samples the applications behind the fence.
     CaptureBackdrop();
     Redraw();
 }

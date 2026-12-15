@@ -71,6 +71,13 @@ public:
     /// fence joins the desktop tree (Win+D, parking, icon-list geometry)
     /// again. No-op for fences that are already children.
     void EnsureHosted();
+    /// Bring-to-front mode: detach from the desktop tree so the fence becomes
+    /// a topmost top-level window (drawn above other applications). Coming
+    /// back is a full rebuild of the fences (see main.cpp), so there is no
+    /// reverse operation here. The saved screen position (m_x / m_y) is
+    /// unchanged by the detach.
+    void DetachToTopLevel();
+    bool IsFloating() const { return m_floating; }
     void SetDragOver(bool over);
     FenceData GetData() const;
     RenderContext& GetRender() { return *m_render; }
@@ -189,6 +196,7 @@ private:
     // True while the app itself has hidden the fence (tray "hide all").
     // External hides (Win+D) leave it false and are undone via WM_FENCE_RESHOW.
     bool m_appHidden = false;
+    bool m_floating = false;    // detached from the desktop, shown topmost
 
     // In-fence icon dragging (mouse capture based). The press picks up the
     // WHOLE selection: one icon when the press collapsed the selection to a
