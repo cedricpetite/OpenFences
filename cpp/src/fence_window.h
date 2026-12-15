@@ -72,11 +72,15 @@ public:
     /// again. No-op for fences that are already children.
     void EnsureHosted();
     /// Bring-to-front mode: detach from the desktop tree so the fence becomes
-    /// a topmost top-level window (drawn above other applications). Coming
+    /// a top-level window raised above other applications. `stayOnTop` keeps
+    /// it in the topmost band (the user's persistent option); otherwise any
+    /// activated window may cover it again, like a normal window. Coming
     /// back is a full rebuild of the fences (see main.cpp), so there is no
     /// reverse operation here. The saved screen position (m_x / m_y) is
     /// unchanged by the detach.
-    void DetachToTopLevel();
+    void DetachToTopLevel(bool stayOnTop);
+    /// Switch an already-detached fence between topmost and normal z-order.
+    void SetTopmost(bool on);
     bool IsFloating() const { return m_floating; }
     void SetDragOver(bool over);
     FenceData GetData() const;

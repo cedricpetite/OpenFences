@@ -22,9 +22,13 @@ std::vector<std::unique_ptr<FenceWindow>> g_fences;
 static HWND g_owner = nullptr;
 static UINT g_taskbarCreated = 0;   // broadcast when explorer (re)starts
 // Bring-to-front mode: fences are temporarily lifted out of the desktop tree
-// as topmost popups so they stay visible above other applications. Transient
-// by design (never persisted): a second tray click puts them back.
+// as popups so they are visible above other applications. Transient by
+// design (never persisted): a second tray click puts them back.
 static bool g_floating = false;
+// The user's persistent option ("Garder au premier plan"): while set, the
+// lifted fences stay in the topmost band instead of yielding to the next
+// activated window.
+static bool g_pinOnTop = false;
 
 // Physical-pixels-per-DIP factor for the primary display. GetDC can fail in
 // a stressed session; fall back to 96 DPI rather than letting every metric
@@ -106,9 +110,9 @@ static void ReparentFence(HWND fence, HWND newParent) {
 static bool s_traySwallowUp = false;
 
 static const wchar_t* TrayTipText() {
-    return g_floating
-        ? L"openFences - au premier plan (clic gauche : remettre sur le bureau)"
-        : L"openFences - clic gauche : passer au premier plan";
+    if (!g_floating) return L"openFences - clic gauche : passer au premier plan";
+    if (g_pinOnTop)  return L"openFences - au premier plan (permanent)";
+    return L"openFences - au premier plan - clic gauche : remettre sur le bureau";
 }
 
 void AddTrayIcon(HWND hwnd) {
@@ -192,7 +196,7 @@ static void CreateFence(int x, int y) {
     if (g_floating) {
         // Created while the other zones are lifted: join them on top instead
         // of slipping back into the desktop tree.
-        g_fences.back()->DetachToTopLevel();
+        g_fences.back()->DetachToTopLevel(g_pinOnTop);
     } else if (g_deskHidden || g_extParked) {
         // It was created under the hidden icon list; park it with the rest.
         HWND lv = FindDesktopLV();
@@ -212,8 +216,9 @@ static void UpdateTrayTip() {
 static void RebuildFences();
 
 // Left click on the tray icon alternates: lift every fence above the other
-// windows, then put them back into the desktop tree. Right click keeps the
-// menu (its checkbox mirrors the same state).
+// windows, then put them back into the desktop tree. The lift is transient
+// (a normal raised window) unless the user checked "Garder au premier plan"
+// in the menu. Right click keeps the menu (its checkbox mirrors that option).
 //
 // A double click delivers UP + DBLCLK + UP: without swallowing that second
 // UP the two toggles cancel out and the icon looks dead to a fast clicker,
@@ -226,7 +231,7 @@ static void BringFencesToFront() {
     // Detaching shows a hidden fence anyway (SWP_SHOWWINDOW), so keep the
     // app-wide state coherent rather than silently reviving it later.
     g_allHidden = false;
-    for (auto& f : g_fences) f->DetachToTopLevel();
+    for (auto& f : g_fences) f->DetachToTopLevel(g_pinOnTop);
     UpdateTrayTip();
 }
 
@@ -269,8 +274,8 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     AppendMenuW(menu, MF_STRING, 101, g_allHidden
         ? L"Afficher toutes les zones"
         : L"Masquer toutes les zones");
-    AppendMenuW(menu, MF_STRING | (g_floating ? MF_CHECKED : 0), 104,
-        L"Zones au premier plan");
+    AppendMenuW(menu, MF_STRING | (g_pinOnTop ? MF_CHECKED : 0), 104,
+        L"Garder au premier plan");
     AppendMenuW(menu, MF_STRING, 103, g_deskHidden
         ? L"Afficher les icônes du bureau"
         : L"Masquer les icônes du bureau");
@@ -341,7 +346,11 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     } else if (cmd == 103) {
         ToggleDesktopIcons();
     } else if (cmd == 104) {
-        ToggleFloating();
+        g_pinOnTop = !g_pinOnTop;
+        if (g_pinOnTop) BringFencesToFront();
+        else if (g_floating)
+            for (auto& f : g_fences) f->SetTopmost(false);
+        UpdateTrayTip();
     } else if (cmd == 112) {
         Config::SetAutoStart(!Config::AutoStartEnabled());
     } else if (cmd >= 120 && cmd <= 123) {
@@ -456,7 +465,10 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // The UP closing a double click was already accounted for by the
             // first UP: toggling again would undo it.
             if (s_traySwallowUp) s_traySwallowUp = false;
-            else                 ToggleFloating();
+            // Pinned fences stay in front: a click re-raises instead of
+            // dismissing them (uncheck the option to get the alternation).
+            else if (!g_floating || g_pinOnTop) BringFencesToFront();
+            else ToggleFloating();
         } else if (ev == WM_LBUTTONDBLCLK) {
             s_traySwallowUp = true;
         }

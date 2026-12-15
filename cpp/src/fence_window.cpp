@@ -1532,14 +1532,15 @@ void FenceWindow::EnsureHosted() {
     Redraw();
 }
 
-void FenceWindow::DetachToTopLevel() {
+void FenceWindow::DetachToTopLevel(bool stayOnTop) {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    HWND zorder = stayOnTop ? HWND_TOPMOST : HWND_TOP;
     if (m_floating) {
         // Already floating: re-assert instead of doing nothing, so a repeated
-        // tray click recovers the zones from behind a newer topmost window
-        // (or from a Win+D minimize) instead of leaving them lost.
+        // tray click recovers the zones from behind a newer window (or from
+        // a Win+D minimize) instead of leaving them lost.
         if (IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
-        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+        SetWindowPos(m_hwnd, zorder, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         Redraw();
         return;
@@ -1556,12 +1557,20 @@ void FenceWindow::DetachToTopLevel() {
     }
     m_floating = true;
     m_appHidden = false;   // shown by SWP_SHOWWINDOW below
-    SetWindowPos(m_hwnd, HWND_TOPMOST, wr.left, wr.top,
+    SetWindowPos(m_hwnd, zorder, wr.left, wr.top,
                  wr.right - wr.left, wr.bottom - wr.top,
                  SWP_SHOWWINDOW | SWP_NOACTIVATE);
     // The frosted glass now samples the applications behind the fence.
     CaptureBackdrop();
     Redraw();
+}
+
+void FenceWindow::SetTopmost(bool on) {
+    if (!m_hwnd || !IsWindow(m_hwnd) || !m_floating) return;
+    // HWND_NOTOPMOST re-enters the normal band at the top, which is exactly
+    // the transient state: the next activated window covers the fence again.
+    SetWindowPos(m_hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void FenceWindow::CaptureBackdrop() {
