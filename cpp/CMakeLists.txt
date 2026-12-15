@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(openFences VERSION 0.1.0 LANGUAGES CXX)
+project(openFences VERSION 0.9.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Static CRT linking so the released .exe is self-contained; recipients do not

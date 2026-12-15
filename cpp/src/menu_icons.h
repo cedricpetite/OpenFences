@@ -19,6 +19,7 @@ enum class MenuGlyph {
     Remove,    // Remove icon from fence (circle + minus)
     Rocket,    // Start with Windows (autostart toggle)
     Folder,    // Open config file location
+    Info,      // About dialog
 };
 
 /// Device-pixel size menu glyphs should be drawn at: 16 logical px scaled

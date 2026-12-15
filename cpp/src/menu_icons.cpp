@@ -140,6 +140,12 @@ static float GlyphDist(MenuGlyph g, float u, float v) {
         seg(3.0f, 4.0f, 6.3f, 4.0f);                         // …across…
         seg(6.3f, 4.0f, 7.6f, 5.7f);                         // …and slant down
         break;
+
+    case MenuGlyph::Info:                                    // circle + i
+        ring(8.0f, 8.0f, 5.4f);
+        disc(8.0f, 5.0f, 0.9f);
+        seg(8.0f, 7.4f, 8.0f, 11.2f);
+        break;
     }
     return m;
 }

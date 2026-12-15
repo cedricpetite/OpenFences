@@ -12,6 +12,7 @@
 #include "menu_icons.h"
 #include "config.h"
 #include "resource.h"
+#include "version.h"
 #include <vector>
 #include <memory>
 #include <algorithm>
@@ -268,6 +269,46 @@ static POINT TrayIconAnchor(HWND hwnd) {
     return p;
 }
 
+static HRESULT CALLBACK AboutDlgCallback(HWND, UINT msg, WPARAM wp, LPARAM, LONG_PTR) {
+    if (msg == TDN_HYPERLINK_CLICKED) {
+        // The target is our fixed repository URL, never data from the dialog.
+        ShellExecuteW(nullptr, L"open", reinterpret_cast<LPCWSTR>(wp), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    return S_OK;
+}
+
+// Tray menu → "À propos": version, one-line pitch and a clickable repository
+// link. The native TaskDialog follows the user's theme and scaling, and
+// handles the link activation itself through AboutDlgCallback.
+static void ShowAboutDialog(HWND owner) {
+    std::wstring linkText = std::wstring(L"<a href=\"") + OF_REPO_URL_W + L"\">" + OF_REPO_URL_W + L"</a>";
+    std::wstring content = L"Organisez votre bureau Windows en zones.\n\n"
+                           L"Version " OF_VERSION_WSTRING L"\n"
+                           L"Dépôt : " + linkText + L"\n\n"
+                           L"Logiciel libre distribué sous licence MIT.";
+
+    TASKDIALOGCONFIG cfg = { sizeof(cfg) };
+    cfg.hwndParent = owner;
+    cfg.hInstance = GetModuleHandleW(nullptr);
+    cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_ENABLE_HYPERLINKS | TDF_USE_HICON_MAIN;
+    cfg.dwCommonButtons = TDCBF_OK_BUTTON;
+    cfg.pszWindowTitle = L"À propos d'openFences";
+    cfg.hMainIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP));
+    if (!cfg.hMainIcon) cfg.hMainIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    cfg.pszMainInstruction = L"openFences";
+    cfg.pszContent = content.c_str();
+    cfg.pfCallback = AboutDlgCallback;
+    if (SUCCEEDED(TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr))) return;
+
+    // comctl32 v6 could not be activated (broken manifest / stripped host):
+    // still surface the version and the address in a plain message box.
+    std::wstring plain = L"Organisez votre bureau Windows en zones.\n\n"
+                         L"Version " OF_VERSION_WSTRING L"\n"
+                         + std::wstring(OF_REPO_URL_W) + L"\n\n"
+                         L"Logiciel libre distribué sous licence MIT.";
+    MessageBoxW(owner, plain.c_str(), L"À propos d'openFences", MB_OK | MB_ICONINFORMATION);
+}
+
 void ShowTrayMenu(HWND hwnd, POINT pt) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 100, L"Nouvelle zone");
@@ -300,11 +341,12 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)gridMenu, L"Grille d'alignement");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 105, L"À propos d'openFences");
     AppendMenuW(menu, MF_STRING, 102, L"Quitter");
 
     // Fluent glyph icons, by menu position (0 New Fence, 1 Hide/Show All
-    // Fences, 2 Bring Zones to Front, 3 Hide/Show Desktop Icons, 4 separator,
-    // 5 Start with Windows, 6 Alignment Grid, 7 separator, 8 Exit).
+    // Fences, 2 Keep On Top, 3 Hide/Show Desktop Icons, 4 separator,
+    // 5 Start with Windows, 6 Alignment Grid, 7 separator, 8 About, 9 Exit).
     // The set owns the HBITMAPs until the menu interaction below has fully
     // returned (MIIM_BITMAP is by reference).
     GlyphBitmapSet glyphs;
@@ -322,7 +364,8 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         icon(1, g_allHidden ? MenuGlyph::Eye : MenuGlyph::EyeOff);
         icon(3, MenuGlyph::Grid);
         icon(5, MenuGlyph::Rocket);
-        icon(8, MenuGlyph::Power);
+        icon(8, MenuGlyph::Info);
+        icon(9, MenuGlyph::Power);
     }
 
     SetForegroundWindow(hwnd);
@@ -356,6 +399,8 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     } else if (cmd >= 120 && cmd <= 123) {
         static const int px[] = { 0, 10, 20, 40 };
         Config::SetSnapGrid(px[cmd - 120]);
+    } else if (cmd == 105) {
+        ShowAboutDialog(hwnd);
     } else if (cmd == 102) {
         Config::SaveNow();   // do not ride on the debounce for a real exit
         NOTIFYICONDATAW nid{};

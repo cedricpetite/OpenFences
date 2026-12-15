@@ -101,6 +101,7 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   - Démarrer avec Windows
   - Grille d'alignement : désactivée, petite (10 px), moyenne (20 px) ou
     grande (40 px)
+  - À propos d'openFences : version, lien du dépôt GitHub
   - Quitter
 
 ---
