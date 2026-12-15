@@ -1,0 +1,57 @@
+# Change-log d'openFences
+
+Toutes les modifications notables de l'application sont consignées dans ce
+fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
+le numéro de version affiché est celui de `cpp/src/version.h`.
+
+## [0.9.0] — 2026-12-15
+
+### Ajouté
+
+- **Bascule bureau ↔ premier plan** depuis l'icône du tray (`cb46da2`, `291d9c9`)
+  - clic gauche : soulève les zones au-dessus des fenêtres, un second clic les
+    renvoie sur le bureau ;
+  - montée **transitoire** par défaut : la fenêtre activée suivante repasse
+    devant ;
+  - option **« Garder au premier plan »** dans le menu du tray pour un maintien
+    permanent ;
+  - double-clic neutralisé (une seule bascule) et infobulle indiquant l'état
+    courant et l'action du prochain clic ;
+  - retour sur le bureau par reconstruction complète des zones, par le même
+    chemin qu'au démarrage.
+- **Presse-papiers d'icônes** : `Ctrl+C`, `Ctrl+X`, `Ctrl+V` entre zones (`921890a`).
+- **Multi-sélection exclusive** et **suppression groupée** (`921890a`).
+- **Touche `Suppr`** au clavier, confirmations de retrait, suppression (corbeille)
+  limitée aux zones mappées, réessai des icônes (`76fde72`).
+- **Navigation clavier** : flèches, `Maj+flèches`, `Début`/`Fin`,
+  `Page préc.`/`Page suiv.`, `Entrée`, `Échap`, et « Nouvelle zone » depuis le
+  menu d'une zone (`fe97c44`).
+- **Annuler / rétablir** (`Ctrl+Z` / `Ctrl+Y`) pour les éditions d'icônes (`2367226`).
+- **« À propos d'openFences »** dans le menu du tray : boîte de dialogue native
+  avec icône, version, lien cliquable vers le dépôt GitHub et licence MIT ;
+  version centralisée dans `version.h`, reprise dans les propriétés de
+  l'exécutable (`582511f`).
+
+### Corrigé et fiabilisé
+
+- **Audit final de robustesse** : icône tray restaurée sur redémarrage de
+  l'Explorateur, purge undo/presse-papiers, gardes des dépôts mappés,
+  validation de `config.json`, gardes nulles du rendu (`9a71248`).
+- **Gardes supplémentaires du rendu** : bitmaps Direct2D, `SetBackdrop`,
+  `CopyWicToDib`, `Present` (`e3ef2f5`).
+- **Audit `/W4` + `/analyze`** : suppression du code mort et des outils de
+  diagnostic (`b174b08`).
+
+### Documentation
+
+- **README réécrit en français** (`cf882e3`, `51f84cb`) : présentation,
+  fonctionnalités, bascule bureau / premier plan, menu du tray complet,
+  structure du projet.
+- **Licence** : mention MIT conservée dans le README, fichier `LICENSE` retiré
+  (`8a32785`, `22e8520`).
+
+## [v0.9-stable] — 2026-12-14
+
+### Point de départ
+
+- État stable avant l'ajout des fonctionnalités ci-dessus (`80cbaba`).

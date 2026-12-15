@@ -164,6 +164,7 @@ openFences/
 │       ├── explorer_sort.cpp   # comparaison de tri des éléments shell
 │       ├── icon_extract.cpp    # extraction des icônes shell
 │       └── menu_icons.cpp      # glyphes vectoriels des menus
+├── CHANGELOG.md                # historique des versions
 ├── CLAUDE.md                   # repères de développement du projet
 ├── CPP_DESIGN.md
 ├── DEV_PLAN.md
@@ -186,6 +187,8 @@ openFences/
 ## Licence
 
 MIT
+
+Voir le [change-log](CHANGELOG.md) pour l'historique des versions.
 
 ---
 
