@@ -12,6 +12,10 @@
 
 ---
 
+![Aperçu d'openFences](docs/apercu.png)
+
+---
+
 ## Présentation
 
 openFences s'insère dans le bureau de Windows et y affiche des **zones**
@@ -164,6 +168,8 @@ openFences/
 │       ├── explorer_sort.cpp   # comparaison de tri des éléments shell
 │       ├── icon_extract.cpp    # extraction des icônes shell
 │       └── menu_icons.cpp      # glyphes vectoriels des menus
+├── docs/
+│   └── apercu.png              # capture d'écran du README
 ├── CHANGELOG.md                # historique des versions
 ├── CLAUDE.md                   # repères de développement du projet
 ├── CPP_DESIGN.md
