@@ -41,12 +41,17 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
   `CopyWicToDib`, `Present` (`e3ef2f5`).
 - **Audit `/W4` + `/analyze`** : suppression du code mort et des outils de
   diagnostic (`b174b08`).
+- **Lien du dépôt dans « À propos »** : `TDN_HYPERLINK_CLICKED` fournit l'URL
+  dans `lParam`, pas `wParam` ; le navigateur s'ouvre désormais au lieu du
+  dossier Documents (`369f8fc`).
 
 ### Documentation
 
 - **README réécrit en français** (`cf882e3`, `51f84cb`) : présentation,
   fonctionnalités, bascule bureau / premier plan, menu du tray complet,
   structure du projet.
+- **Capture d'écran d'aperçu** (`docs/apercu.png`, `4ac2777`) affichée sous les
+  badges du README et reprise dans la description de la release `v0.9.0`.
 - **Licence** : mention MIT conservée dans le README, fichier `LICENSE` retiré
   (`8a32785`, `22e8520`).
 
