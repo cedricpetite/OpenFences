@@ -269,10 +269,13 @@ static POINT TrayIconAnchor(HWND hwnd) {
     return p;
 }
 
-static HRESULT CALLBACK AboutDlgCallback(HWND, UINT msg, WPARAM wp, LPARAM, LONG_PTR) {
+static HRESULT CALLBACK AboutDlgCallback(HWND, UINT msg, WPARAM, LPARAM lp, LONG_PTR) {
     if (msg == TDN_HYPERLINK_CLICKED) {
-        // The target is our fixed repository URL, never data from the dialog.
-        ShellExecuteW(nullptr, L"open", reinterpret_cast<LPCWSTR>(wp), nullptr, nullptr, SW_SHOWNORMAL);
+        // TaskDialog hands the HREF over in lParam, not wParam. Passing an
+        // empty file (the wParam value) to ShellExecute opens Documents
+        // instead of the browser; the target is our fixed repository URL.
+        if (lp)
+            ShellExecuteW(nullptr, L"open", reinterpret_cast<LPCWSTR>(lp), nullptr, nullptr, SW_SHOWNORMAL);
     }
     return S_OK;
 }
