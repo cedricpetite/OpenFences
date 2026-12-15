@@ -52,7 +52,13 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
 - **Verre dépoli** : flou du fond du bureau, teinte et bordure réglables.
 - **Panneau d'apparence** par zone : couleurs de fond et de barre de titre
   (palettes prédéfinies ou personnalisées), opacité, police et taille,
-  alignement du titre, hauteur de la barre de titre, mode d'affichage.
+  alignement du titre, hauteur de la barre de titre, mode d'affichage
+  (grille ou liste), tri automatique par nom et hauteur automatique.
+- **Menu contextuel de zone** : renommer, nouvelle zone, sous-menu
+  « Nouveau » hérité du bureau (ou du dossier associé), supprimer la zone,
+  trier par (nom, date, taille, type), associer ou dissocier un dossier.
+  Sur un élément : menu shell habituel, « Retirer de la zone » (les fichiers
+  restent intacts) ou « Supprimer » (corbeille, avec confirmation).
 - **Menus contextuels Fluent** dessinés maison, à l'aspect Windows 11.
 
 ### ⌨️ Utilisation
@@ -68,13 +74,34 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
 - **Renommage rapide** : second clic sur une entrée déjà sélectionnée, ou `F2`.
 - **Raccourci global** `Ctrl+Maj+H` : masquer/afficher les icônes du bureau.
 
+### 🔄 Bureau et premier plan
+
+- **Clic gauche sur l'icône du tray** : bascule les zones entre le bureau et
+  le premier plan. Un second clic les renvoie sur le bureau.
+- **Montée transitoire** : par défaut, les zones soulevées restent de simples
+  fenêtres — dès qu'une autre fenêtre est activée, elle repasse devant,
+  comme avec n'importe quelle fenêtre.
+- **Option « Garder au premier plan »** : cochée dans le menu du tray, elle
+  maintient les zones au-dessus de toutes les fenêtres ; un clic gauche les
+  ramène alors devant au lieu de les renvoyer sur le bureau.
+- **Retour sur le bureau** : les zones sont reconstruites par le même chemin
+  qu'au démarrage, ce qui garantit un affichage correct.
+- **Double-clic neutralisé** : un double-clic sur l'icône ne compte que pour
+  une seule bascule. L'infobulle indique l'état courant et l'action du
+  prochain clic.
+
 ### 🖥 Menu de la zone de notification
 
-- Nouvelle zone
-- Masquer / afficher toutes les zones
-- Masquer / afficher les icônes du bureau
-- Démarrer avec Windows
-- Quitter
+- **Clic gauche** : basculer bureau ↔ premier plan
+- **Clic droit** :
+  - Nouvelle zone
+  - Masquer / afficher toutes les zones
+  - Garder au premier plan
+  - Masquer / afficher les icônes du bureau
+  - Démarrer avec Windows
+  - Grille d'alignement : désactivée, petite (10 px), moyenne (20 px) ou
+    grande (40 px)
+  - Quitter
 
 ---
 
@@ -133,6 +160,7 @@ openFences/
 │       ├── context_menu.cpp    # menus Fluent façon Windows 11
 │       ├── settings_panel.cpp  # panneau de réglages d'apparence
 │       ├── config.cpp          # lecture/écriture JSON, démarrage auto
+│       ├── explorer_sort.cpp   # comparaison de tri des éléments shell
 │       ├── icon_extract.cpp    # extraction des icônes shell
 │       └── menu_icons.cpp      # glyphes vectoriels des menus
 ├── CLAUDE.md                   # repères de développement du projet
