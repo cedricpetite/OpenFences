@@ -4,6 +4,17 @@ Toutes les modifications notables de l'application sont consignées dans ce
 fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
 le numéro de version affiché est celui de `cpp/src/version.h`.
 
+## [Non publié]
+
+### Ajouté
+
+- **Pare-feu Windows** : deux règles de blocage `openFences - bloquer entrant`
+  et `openFences - bloquer sortant` (tous profils, tout protocole, groupe
+  `openFences`) ciblant l'exécutable courant. Vérifiées à chaque lancement et
+  recréées ou mises à jour si absentes, désactivées ou obsolètes ; création
+  élevée via le mode `--firewall-rules` (UAC) sur une session non
+  administrateur (`1f0bb51`).
+
 ## [0.9.0] — 2026-12-15
 
 ### Ajouté
