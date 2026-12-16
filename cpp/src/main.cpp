@@ -11,6 +11,7 @@
 #include "settings_panel.h"
 #include "menu_icons.h"
 #include "config.h"
+#include "firewall.h"
 #include "resource.h"
 #include "version.h"
 #include <vector>
@@ -625,8 +626,61 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// ── Pare-feu ──
+// Runs on every launch: the two block rules are read back (allowed without
+// elevation) and created/refreshed only when missing or stale. A standard
+// user cannot write firewall rules, so that rare case re-launches this same
+// executable elevated (UAC once) through the --firewall-rules helper below;
+// launch-time verification stays silent once the rules exist.
+static std::wstring CurrentExePath() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+        if (n == 0) return {};
+        if (n < buf.size()) { buf.resize(n); return buf; }
+        if (buf.size() >= 32768) return {};
+        buf.resize(buf.size() * 2);
+    }
+}
+
+static bool IsFirewallHelper() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+    bool helper = argc == 2 && _wcsicmp(argv[1], L"--firewall-rules") == 0;
+    LocalFree(argv);
+    return helper;
+}
+
+static void EnsureFirewallRules(const std::wstring& exePath) {
+    if (exePath.empty()) return;
+    if (FirewallRules::Check(exePath) == FirewallRules::State::Present) return;
+    HRESULT hr = FirewallRules::Add(exePath);
+    if (hr != E_ACCESSDENIED && hr != HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) return;
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exePath.c_str();
+    sei.lpParameters = L"--firewall-rules";
+    sei.nShow = SW_HIDE;
+    if (ShellExecuteExW(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
+        CloseHandle(sei.hProcess);
+    }
+}
+
 // ── Entry ──
 int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int) {
+    // Helper mode runs before the single-instance mutex: the elevated copy
+    // only creates the firewall rules and exits, alongside the main instance.
+    if (IsFirewallHelper()) {
+        ComInit helperCom;
+        FirewallRules::Add(CurrentExePath());
+        return 0;
+    }
+
     // 第二个实例会把围栏重复绘制在同一桌面上；命名互斥体保证只有一个实例
     // （进程崩溃时系统自动释放，不会留下死锁）。
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"openFences_SingleInstance");
@@ -634,6 +688,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
 
     EnableDpiAwareness();
     ComInit com;
+    EnsureFirewallRules(CurrentExePath());
     InitCommonControls();
     FenceWindow::RegisterClass(hInst);
 

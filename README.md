@@ -94,6 +94,17 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   une seule bascule. L'infobulle indique l'état courant et l'action du
   prochain clic.
 
+### 🔒 Confidentialité et réseau
+
+- **Aucune communication réseau** : openFences n'ouvre aucune connexion et
+  n'embarque ni télémétrie ni mise à jour automatique.
+- **Pare-feu Windows** : à chaque lancement, l'application vérifie la présence
+  de deux règles de blocage qui lui sont propres — `openFences - bloquer entrant`
+  et `openFences - bloquer sortant` (tous profils, tout protocole, groupées sous
+  `openFences`) — et les crée ou les met à jour si elles manquent ou ne ciblent
+  plus l'exécutable courant. Sans droits administrateur, la création demande une
+  fois l'élévation (UAC) ; les lancements suivants se contentent de vérifier.
+
 ### 🖥 Menu de la zone de notification
 
 - **Clic gauche** : basculer bureau ↔ premier plan
@@ -165,6 +176,7 @@ openFences/
 │       ├── context_menu.cpp    # menus Fluent façon Windows 11
 │       ├── settings_panel.cpp  # panneau de réglages d'apparence
 │       ├── config.cpp          # lecture/écriture JSON, démarrage auto
+│       ├── firewall.cpp        # règles de blocage du pare-feu Windows
 │       ├── explorer_sort.cpp   # comparaison de tri des éléments shell
 │       ├── icon_extract.cpp    # extraction des icônes shell
 │       └── menu_icons.cpp      # glyphes vectoriels des menus

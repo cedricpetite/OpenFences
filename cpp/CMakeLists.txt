@@ -35,6 +35,7 @@ add_executable(openfences
     src/menu_icons.cpp
     src/config.cpp
     src/explorer_sort.cpp
+    src/firewall.cpp
     src/app.rc
 )
 
@@ -48,7 +49,7 @@ target_link_options(openfences PRIVATE
 target_include_directories(openfences PRIVATE src)
 target_link_libraries(openfences PRIVATE
     d2d1 dwrite windowscodecs
-    ole32 shlwapi shell32 comctl32 comdlg32
+    ole32 oleaut32 shlwapi shell32 comctl32 comdlg32
     advapi32
     nlohmann_json::nlohmann_json
 )
