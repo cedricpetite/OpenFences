@@ -183,9 +183,6 @@ openFences/
 ├── docs/
 │   └── apercu.png              # capture d'écran du README
 ├── CHANGELOG.md                # historique des versions
-├── CLAUDE.md                   # repères de développement du projet
-├── CPP_DESIGN.md
-├── DEV_PLAN.md
 └── README.md
 ```
 
