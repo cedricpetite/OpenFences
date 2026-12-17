@@ -123,7 +123,9 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
 
 ## Démarrage rapide
 
-1. Récupérez `openfences.exe` (compilé depuis les sources, voir ci-dessous).
+1. Récupérez `openfences.exe` depuis la
+   [page des releases](https://github.com/cedricpetite/openFences/releases)
+   (ou compilez-le depuis les sources, voir ci-dessous).
 2. Placez-le où vous voulez et lancez-le : l'icône apparaît dans la zone de
    notification.
 3. Glissez des icônes dans une zone du bureau, ou créez-en une via le menu de

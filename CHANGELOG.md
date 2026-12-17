@@ -4,7 +4,7 @@ Toutes les modifications notables de l'application sont consignées dans ce
 fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
 le numéro de version affiché est celui de `cpp/src/version.h`.
 
-## [Non publié]
+## [0.10.0] — 2026-12-17
 
 ### Ajouté
 
@@ -14,6 +14,16 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
   recréées ou mises à jour si absentes, désactivées ou obsolètes ; création
   élevée via le mode `--firewall-rules` (UAC) sur une session non
   administrateur (`1f0bb51`).
+
+### Documentation
+
+- **Capture d'écran** `docs/apercu.png` (`4ac2777`) affichée sous les badges du
+  README et reprise dans les descriptions des releases.
+- **Documents de développement** : retrait des fichiers obsolètes
+  (`CLAUDE.md`, `CPP_DESIGN.md`, `DEV_PLAN.md`, `2979cb6`), puis `CLAUDE.md`
+  recréé en français (`76d8c0b`).
+- **Commentaires du code** : dernières références chinoises remplacées par le
+  français (`976aee4`).
 
 ## [0.9.0] — 2026-12-15
 
@@ -61,8 +71,6 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
 - **README réécrit en français** (`cf882e3`, `51f84cb`) : présentation,
   fonctionnalités, bascule bureau / premier plan, menu du tray complet,
   structure du projet.
-- **Capture d'écran d'aperçu** (`docs/apercu.png`, `4ac2777`) affichée sous les
-  badges du README et reprise dans la description de la release `v0.9.0`.
 - **Licence** : mention MIT conservée dans le README, fichier `LICENSE` retiré
   (`8a32785`, `22e8520`).
 
