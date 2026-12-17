@@ -42,7 +42,7 @@ static float ScreenScale() {
     return dpi > 0 ? dpi / 96.0f : 1.0f;
 }
 
-// ── DPI 感知 ──
+// ── Perception DPI ──
 // Without this, Windows virtualizes the process at 96 DPI on scaled displays
 // and bitmap-upscales every window we present — the classic cause of blurry
 // icons/text at 125%/150% scaling. Must run before any window is created.
@@ -69,7 +69,7 @@ static void EnableDpiAwareness() {
     SetProcessDPIAware();
 }
 
-// ── 桌面图标约束 ──
+// ── Contraintes des icônes du bureau ──
 // LVM_* message constants come from <commctrl.h>
 
 HWND FindDesktopLV() {
@@ -104,7 +104,7 @@ static void ReparentFence(HWND fence, HWND newParent) {
                  SWP_NOACTIVATE);
 }
 
-// ── 托盘 ──
+// ── Zone de notification ──
 #define WM_TRAYICON (WM_APP + 1)
 
 // True when the next left-button UP belongs to a double click whose first UP
@@ -681,8 +681,9 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
         return 0;
     }
 
-    // 第二个实例会把围栏重复绘制在同一桌面上；命名互斥体保证只有一个实例
-    // （进程崩溃时系统自动释放，不会留下死锁）。
+    // Un second instance redessinerait les zones en double sur le même bureau ;
+    // le mutex nommé garantit une instance unique (libéré par le système si le
+    // processus plante, sans interblocage résiduel).
     HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"openFences_SingleInstance");
     if (!singleInstance || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 

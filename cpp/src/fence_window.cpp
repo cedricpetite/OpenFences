@@ -110,7 +110,7 @@ HWND FenceWindow::DesktopHost() {
 
 // ── OLE Drop Target ──
 // DragAcceptFiles only surfaces CF_HDROP (filesystem paths). System icons
-// (此电脑, 回收站) are shell namespace objects carried as CFSTR_SHELLIDLIST
+// (Ce PC, Corbeille) are shell namespace objects carried as CFSTR_SHELLIDLIST
 // PIDLs. RegisterDragDrop + IDropTarget receives both, and
 // SHCreateShellItemArrayFromDataObject resolves them uniformly into IShellItem
 // objects from which we extract display names and parse paths.
@@ -387,7 +387,7 @@ public:
         }
 
         if (!handled) {
-            // Shell namespace objects (此电脑, 回收站) travel as PIDLs only.
+            // Shell namespace objects (Ce PC, Corbeille) travel as PIDLs only.
             CComPtr<IShellItemArray> items;
             if (FAILED(SHCreateShellItemArrayFromDataObject(pDataObj, IID_PPV_ARGS(&items))) || !items) {
                 *pdwEffect = DROPEFFECT_NONE;
@@ -2119,25 +2119,25 @@ static HRESULT CreateShellContextMenu(const std::wstring& path, IContextMenu** p
 
 // ── "New" submenu (the shell's own NewMenuHandler) ──
 //
-// Explorer's 新建 submenu is produced by the handler registered under
+// Explorer's "Nouveau" submenu is produced by the handler registered under
 // HKCR\Directory\Background\shellex\ContextMenuHandlers\New (stable CLSID
 // since Win2000). Instantiating it directly yields the exact system menu —
 // localized labels, third-party ShellNew templates — and InvokeCommand
 // creates the file in the folder the handler was initialized with. Passing
 // the desktop PIDL (not a plain folder path) makes the handler recognize the
-// desktop, so it adds the desktop-only entries like 快捷方式.
+// desktop, so it adds the desktop-only entries like "Raccourci".
 static const CLSID kCLSID_NewMenu = { 0xD969A300, 0xE7FF, 0x11D0,
                                       { 0xA9, 0x3B, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x19 } };
 
 // Command-id base the handler owns inside the fence menu (above our own ids).
 static const int kCmdNewFirst = 0x200;
 
-// Set while a 新建 menu session is live so the fence wndproc can forward the
+// Set while a "Nouveau" menu session is live so the fence wndproc can forward the
 // menu messages the handler needs (Explorer does the same forwarding).
 static IContextMenu* s_activeNewCM = nullptr;
 
 // The shell handler creates the file but doesn't tell us its final name
-// ("新建 文本文档 (2).txt" on collisions), so diff the folder's names
+// ("Nouveau document texte (2).txt" on collisions), so diff the folder's names
 // around the invocation to find it.
 static void SnapshotFolderNames(const std::wstring& dir, std::vector<std::wstring>& out) {
     if (dir.empty()) return;
@@ -2178,7 +2178,7 @@ static const int kCmdSortDesc    = 0x8015;
 // "remove from fence" entry appended. Returns false only when no system menu
 // could be produced (caller falls back to the plain fence menu). Sets
 // `invoked` when a shell command ran, `removeChosen` for our own verb, and
-// `renameChosen` when the shell's 重命名 verb was picked (the caller starts
+// `renameChosen` when the shell's "Renommer" verb was picked (the caller starts
 // the fence's in-place rename instead of handing it to Explorer).
 static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
                                 const std::wstring& displayName, int selCount,
@@ -2291,7 +2291,7 @@ void FenceWindow::RegisterClass(HINSTANCE hInst) {
 LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* self = (FenceWindow*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
 
-    // While the 新建 menu session is live, forward the menu messages the
+    // While the "Nouveau" menu session is live, forward the menu messages the
     // shell handler needs (Explorer forwards these to its handlers too):
     // WM_INITMENUPOPUP fills the lazy submenu, DRAW/MEASURE let the classic
     // TrackPopupMenu fallback render the handler's owner-drawn icons.
@@ -3008,10 +3008,10 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         AppendMenuW(menu, MF_STRING, 17, L"Nouvelle zone");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-        // Explorer's own 新建 submenu, queried straight into the fence menu.
+        // Explorer's own "Nouveau" submenu, queried straight into the fence menu.
         // Mapped fences create into their folder; unmapped ones point the
         // handler at the desktop PIDL itself so the entries match the system
-        // desktop menu exactly (e.g. 快捷方式).
+        // desktop menu exactly (e.g. "Raccourci").
         PIDLIST_ABSOLUTE pidlNewFolder = nullptr;
         if (self && self->IsMapped())
             SHParseDisplayName(self->m_sourceFolder.c_str(), nullptr,
@@ -3203,7 +3203,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 break;
             }
             default:
-                // An entry from the shell 新建 submenu: hand it back to the
+                // An entry from the shell "Nouveau" submenu: hand it back to the
                 // handler, which creates the file in the target folder.
                 if (cmd > kCmdNewFirst && cmd <= 0x7FFF && spNewCM && self) {
                     std::wstring targetDir = self->m_sourceFolder;
@@ -3252,7 +3252,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 break;
             }
         }
-        // Destroy only after dispatch: the shell 新建 handler keeps its
+        // Destroy only after dispatch: the shell "Nouveau" handler keeps its
         // cached submenu alive until InvokeCommand runs — destroying the
         // menu first makes it fail with E_FAIL.
         DestroyMenu(menu);
