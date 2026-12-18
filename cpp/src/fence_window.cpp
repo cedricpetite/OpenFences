@@ -2426,6 +2426,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // Clicking anywhere on the fence claims the keyboard: F2 renames the
         // selection, Ctrl+C/X/V move icons around.
         self->TakeKeyboardFocus();
+        self->m_titleFocus = false;
         self->m_renamePress = false;
 
         // List-mode scrollbar hit test (before icon/chevron/move handling)
@@ -2475,6 +2476,8 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         if (!self->m_renaming && my < (int)self->m_render->Appearance().titleH) {
+            // F2 now targets the zone title (see WM_KEYDOWN).
+            self->m_titleFocus = true;
             // Top-right corner of the title bar = collapse/expand arrow.
             int arrowL = (int)(self->m_render->Width() - self->m_render->Appearance().titleH);
             if (mx >= arrowL) {
@@ -3348,9 +3351,13 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (self && self->m_searchFocused) {
             if (wp == VK_ESCAPE) { self->ClearSearch(); }
         } else if (self && wp == VK_F2) {
-            // Rename the selected entry, Explorer style.
+            // Explorer style: rename the selected entry. With no selection,
+            // or when the last click was on the title bar, rename the zone.
             int idx = self->SelectedIndex();
-            if (idx >= 0) self->EnterIconRename(idx);
+            if (!self->m_titleFocus && idx >= 0)
+                self->EnterIconRename(idx);
+            else
+                self->EnterRename();
         } else if (self && wp == VK_DELETE) {
             // Delete key = the zone's delete verb, always confirmed: entries
             // only for a normal fence, real files for a folder-mapped one.
@@ -3372,6 +3379,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (self && !(GetKeyState(VK_CONTROL) & 0x8000) &&
                    (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN ||
                     wp == VK_HOME || wp == VK_END || wp == VK_PRIOR || wp == VK_NEXT)) {
+            self->m_titleFocus = false;   // keyboard selection takes over F2
             self->NavigateIcons((int)wp, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
         } else if (self && !self->m_searchFocused &&
                    (GetKeyState(VK_CONTROL) & 0x8000) &&
@@ -3385,6 +3393,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 self->PasteClipboard();
             } else if (wp == 'A') {
                 // Select all (only the visible entries while a search runs).
+                self->m_titleFocus = false;
                 self->m_selectedPaths.clear();
                 for (int i = 0; i < (int)self->m_icons.size(); i++) {
                     if (self->SearchActive() &&

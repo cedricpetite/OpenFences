@@ -21,6 +21,15 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
   ne sont réappliquées que si le thème effectif a changé : des réglages
   manuels par zone survivent au redémarrage.
 
+### Corrigé
+
+- **`F2` sur le titre d'une zone** : le raccourci ne faisait rien sans
+  sélection d'icône. Il renomme maintenant la zone (même comportement que le
+  double-clic sur le titre) ; un clic sur la barre de titre cible aussi le
+  renommage de la zone même si une icône restait sélectionnée, tandis que la
+  navigation clavier ou un clic sur une icône redonne `F2` au renommage de
+  l'élément.
+
 ## [0.10.0] — 2026-12-17
 
 ### Ajouté

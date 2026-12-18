@@ -285,6 +285,9 @@ private:
     int  m_resizePtX = 0, m_resizePtY = 0;  // cursor at drag start (parent-client)
 
     bool m_renaming = false;
+    // Last click landed on the title bar: F2 then renames the zone, not a
+    // selected icon (which stays selected when the title is clicked).
+    bool m_titleFocus = false;
     std::wstring m_renameBuf;
     int  m_renameIcon = -1;           // icon being renamed (-1 = none)
     std::wstring m_iconRenameBuf;     // base name (extension kept separately)

@@ -74,8 +74,10 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   ou `Ctrl+A`. Une seule zone affiche une sélection à la fois.
 - **Presse-papiers interne** : `Ctrl+C`, `Ctrl+X`, `Ctrl+V` entre zones.
 - **Navigation clavier** : flèches, `Maj+flèches`, `Début`/`Fin`,
-  `Page préc.`/`Page suiv.`, `Entrée` pour ouvrir, `F2` pour renommer,
-  `Suppr` pour retirer, `Échap` pour désélectionner.
+  `Page préc.`/`Page suiv.`, `Entrée` pour ouvrir, `F2` pour renommer
+  (l'élément sélectionné, ou le titre de la zone si rien n'est sélectionné ou
+  après un clic sur la barre de titre), `Suppr` pour retirer, `Échap` pour
+  désélectionner.
 - **Annuler / rétablir** : `Ctrl+Z` et `Ctrl+Y` pour les éditions d'icônes
   (retrait, collage, renommage, déplacement).
 - **Renommage rapide** : second clic sur une entrée déjà sélectionnée, ou `F2`.
