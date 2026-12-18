@@ -789,28 +789,47 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
     // Scale default layout to physical pixels (design values are at 96 DPI)
     float s = ScreenScale();
 
-    // Restore the persisted layout (fences, icons, appearance). Only a
-    // missing/unreadable config falls back to the three starter fences — an
-    // empty list is a valid saved state (everything deleted).
-    if (!Config::LoadApp()) {
-        FenceData fences[] = {
-            { L"f1", L"Applications",
-              (int)(50*s),  (int)(50*s),  (int)(280*s), (int)(280*s) },
-            { L"f2", L"Documents",
-              (int)(370*s), (int)(50*s),  (int)(280*s), (int)(380*s) },
-            { L"f3", L"Projets",
-              (int)(50*s),  (int)(360*s), (int)(280*s), (int)(220*s) },
-        };
-        for (auto& fd : fences)
-            g_fences.push_back(std::make_unique<FenceWindow>(fd));
-        // The portable layout promises a config file next to the exe: create
-        // it now instead of waiting for the first edit. An EXISTING file that
-        // failed to parse is first kept aside as .bad - it may still be
-        // recoverable by hand, and the save below would destroy it.
+    // Restore the persisted layout (fences, icons, appearance). A missing
+    // config starts from the three starter fences. An existing but
+    // unreadable file is kept aside as .bad (it may still be repaired by
+    // hand) and, when a valid backup exists, offered for restoration before
+    // falling back to the defaults.
+    bool loaded = Config::LoadApp();
+    if (!loaded) {
         const std::wstring& cfgPath = Config::Path();
-        if (GetFileAttributesW(cfgPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        bool hadFile = GetFileAttributesW(cfgPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        bool restored = false;
+        if (hadFile) {
             CopyFileW(cfgPath.c_str(), (cfgPath + L".bad").c_str(), FALSE);
-        Config::SaveNow();
+            if (Config::BackupAvailable()) {
+                std::wstring msg =
+                    L"Le fichier de configuration (config.json) est illisible ou corrompu.\n\n"
+                    L"Restaurer la dernière sauvegarde valide (config.json.bak) ?\n\n"
+                    L"Oui : revenir à la sauvegarde.\n"
+                    L"Non : repartir d'une configuration par défaut (le fichier illisible "
+                    L"est conservé sous config.json.bad).";
+                // "Non" par défaut : convention de l'application pour toute
+                // action qui remplace des données.
+                if (MessageBoxW(nullptr, msg.c_str(), L"openFences",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+                    restored = Config::RestoreBackup() && Config::LoadApp();
+            }
+        }
+        if (!restored) {
+            FenceData fences[] = {
+                { L"f1", L"Applications",
+                  (int)(50*s),  (int)(50*s),  (int)(280*s), (int)(280*s) },
+                { L"f2", L"Documents",
+                  (int)(370*s), (int)(50*s),  (int)(280*s), (int)(380*s) },
+                { L"f3", L"Projets",
+                  (int)(50*s),  (int)(360*s), (int)(280*s), (int)(220*s) },
+            };
+            for (auto& fd : fences)
+                g_fences.push_back(std::make_unique<FenceWindow>(fd));
+            // The portable layout promises a config file next to the exe:
+            // create it now instead of waiting for the first edit.
+            Config::SaveNow();
+        }
     }
 
     // Bring the zones in line with the saved global theme. When nothing

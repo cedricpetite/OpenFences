@@ -149,9 +149,16 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
 Portable : la configuration est enregistrée dans **`config.json`**, à côté de
 `openfences.exe`. Elle contient la disposition des zones, leur apparence, leurs
 icônes, l'éventuel dossier associé et les préférences globales (thème
-d'apparence, grille d'alignement, état de masquage). Une sauvegarde atomique évite toute
-corruption ; un fichier illisible est ignoré et l'application repart de zéro
-plutôt que de refuser de démarrer.
+d'apparence, grille d'alignement, état de masquage).
+
+Avant chaque écriture, la dernière version valide est conservée dans
+**`config.json.bak`** (copie atomique) ; un fichier déjà corrompu ne remplace
+jamais cette sauvegarde. Si `config.json` devient illisible au démarrage et
+qu'une sauvegarde valide existe, l'application propose de la restaurer
+(bouton « Non » par défaut). Le fichier illisible est de toute façon conservé
+sous **`config.json.bad`** ; en cas de refus ou sans sauvegarde valide,
+l'application repart d'une configuration par défaut plutôt que de refuser de
+démarrer.
 
 ---
 

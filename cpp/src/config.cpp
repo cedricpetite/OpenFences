@@ -66,6 +66,51 @@ std::wstring FromUtf8(const std::string& s) {
     return w;
 }
 
+// Whole small text file reader shared by the config loader and the backup
+// validation. Rejects implausible sizes instead of allocating gigabytes:
+// a real config is a few KB, and INVALID_FILE_SIZE doubles as error code.
+bool ReadWholeFile(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD size = GetFileSize(h, nullptr);
+    if (size == INVALID_FILE_SIZE || size > 64u * 1024u * 1024u) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(size);
+    DWORD got = 0;
+    BOOL ok = size == 0 || ReadFile(h, out.data(), size, &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got != size) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+// A config or backup is only trusted when it parses as the JSON object shape
+// LoadApp expects; allow_exceptions=false degrades corruption to "false".
+bool IsValidConfigFile(const std::wstring& path) {
+    std::string txt;
+    if (!ReadWholeFile(path, txt)) return false;
+    json j = json::parse(txt.begin(), txt.end(), nullptr, false);
+    return !j.is_discarded() && j.is_object();
+}
+
+// Atomic copy (write a sibling .tmp, then rename) so a crash mid-copy can
+// never leave a truncated backup behind.
+bool CopyFileAtomic(const std::wstring& src, const std::wstring& dst) {
+    std::wstring tmp = dst + L".tmp";
+    if (!CopyFileW(src.c_str(), tmp.c_str(), FALSE)) return false;
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
 // Copy a JSON array of 4 numbers into an rgba float[4]; untouched when the
 // value is missing or malformed (keeps the design default).
 void GetColor4(const json& j, const char* key, float out[4]) {
@@ -249,6 +294,11 @@ bool SaveNow() {
     // Atomic replace next to the exe: write .tmp, then rename over the real
     // file (the exe directory always exists, so no directory creation).
     std::wstring path = Path();
+    // Keep the last known-good file as config.json.bak before overwriting
+    // it. Only a current file that still parses is promoted, so a corrupt
+    // config.json can never replace the last good backup.
+    if (IsValidConfigFile(path))
+        CopyFileAtomic(path, path + L".bak");
     std::wstring tmp = path + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -276,26 +326,12 @@ void MarkDirty() {
 }
 
 bool LoadApp() {
-    HANDLE h = CreateFileW(Path().c_str(), GENERIC_READ, FILE_SHARE_READ,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD size = GetFileSize(h, nullptr);
-    // INVALID_FILE_SIZE is also the error sentinel; a real config is tiny,
-    // so anything implausible is treated as unreadable instead of trying to
-    // allocate gigabytes.
-    if (size == INVALID_FILE_SIZE || size > 64u * 1024u * 1024u) {
-        CloseHandle(h);
-        return false;
-    }
-    std::vector<char> bytes(size);
-    DWORD got = 0;
-    BOOL ok = ReadFile(h, bytes.data(), size, &got, nullptr);
-    CloseHandle(h);
-    if (!ok || got != size) return false;
+    std::string txt;
+    if (!ReadWholeFile(Path(), txt)) return false;
 
     // allow_exceptions=false: a corrupt file degrades to "no config", and
     // the caller falls back to the defaults instead of failing to start.
-    json j = json::parse(bytes.begin(), bytes.end(), nullptr, false);
+    json j = json::parse(txt.begin(), txt.end(), nullptr, false);
     if (j.is_discarded() || !j.is_object()) return false;
 
     if (j.contains("fences") && j["fences"].is_array())
@@ -399,6 +435,16 @@ bool WindowsPrefersLight() {
             != ERROR_SUCCESS)
         return false;
     return value != 0;
+}
+
+bool BackupAvailable() {
+    return IsValidConfigFile(Path() + L".bak");
+}
+
+bool RestoreBackup() {
+    std::wstring bak = Path() + L".bak";
+    if (!IsValidConfigFile(bak)) return false;
+    return CopyFileAtomic(bak, Path());
 }
 
 } // namespace Config

@@ -64,4 +64,17 @@ void SetAppliedTheme(int effective);       // 0/1, persisted on the debounce
 /// (HKCU\...\Themes\Personalize\AppsUseLightTheme). Read-only.
 bool WindowsPrefersLight();
 
+/// Safety copy of the last known-good configuration: SaveNow copies the
+/// existing file to `config.json.bak` (atomically) before replacing it,
+/// but only while that existing file still parses. A corrupt config.json
+/// therefore never overwrites the last good backup.
+///
+/// True when `config.json.bak` exists and is itself a valid configuration.
+bool BackupAvailable();
+
+/// Replace the unreadable config.json with the valid backup (atomic).
+/// The caller then calls LoadApp() again. Returns false when the backup is
+/// missing/invalid or the copy fails.
+bool RestoreBackup();
+
 } // namespace Config

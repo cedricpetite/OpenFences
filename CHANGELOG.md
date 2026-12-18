@@ -4,6 +4,17 @@ Toutes les modifications notables de l'application sont consignées dans ce
 fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
 le numéro de version affiché est celui de `cpp/src/version.h`.
 
+## [Non publié]
+
+### Ajouté
+
+- **Sauvegarde de `config.json`** : avant chaque écriture, la dernière version
+  valide est copiée vers `config.json.bak` (remplacement atomique) ; un
+  fichier déjà corrompu n'écrase jamais cette sauvegarde. Au démarrage, si
+  `config.json` est illisible, il est conservé sous `config.json.bad` et
+  l'application propose de restaurer `config.json.bak` (bouton « Non » par
+  défaut : repartir d'une configuration par défaut, sauvegarde intacte).
+
 ## [0.11.0] — 2026-12-18
 
 ### Ajouté
