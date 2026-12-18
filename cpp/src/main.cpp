@@ -186,6 +186,60 @@ static void WatchDesktopIconVisibility() {
     }
 }
 
+// ── Thème global ──
+// Deux palettes de rôles identiques : la sombre est l'apparence historique,
+// la claire inverse les contrastes (texte foncé, voile clair, accents plus
+// soutenus). Seules les zones sont repeintes ; les menus Fluent dessinés
+// maison gardent leur habillage sombre.
+static void ApplyPalette(FenceAppearance& a, bool light) {
+    const float bgDark[4]     = {0.08f, 0.08f, 0.10f, 0.55f};
+    const float bgLight[4]    = {0.97f, 0.97f, 0.98f, 0.62f};
+    const float titleDark[4]  = {0.05f, 0.05f, 0.07f, 0.80f};
+    const float titleLight[4] = {0.93f, 0.94f, 0.96f, 0.88f};
+    const float borderDark[4] = {1.00f, 1.00f, 1.00f, 0.10f};
+    const float borderLight[4]= {0.00f, 0.00f, 0.00f, 0.12f};
+    const float sepDark[4]    = {1.00f, 1.00f, 1.00f, 0.06f};
+    const float sepLight[4]   = {0.00f, 0.00f, 0.00f, 0.08f};
+    const float textDark[4]   = {1.00f, 1.00f, 1.00f, 0.93f};
+    const float textLight[4]  = {0.10f, 0.10f, 0.12f, 0.95f};
+    const float iconDark[4]   = {1.00f, 1.00f, 1.00f, 0.65f};
+    const float iconLight[4]  = {0.15f, 0.15f, 0.18f, 0.80f};
+    const float accentDark[4] = {0.35f, 0.55f, 0.95f, 1.00f};
+    const float accentLight[4]= {0.13f, 0.38f, 0.80f, 1.00f};
+    for (int i = 0; i < 4; i++) {
+        a.bg[i]       = light ? bgLight[i]     : bgDark[i];
+        a.title[i]    = light ? titleLight[i]  : titleDark[i];
+        a.border[i]   = light ? borderLight[i] : borderDark[i];
+        a.sep[i]      = light ? sepLight[i]    : sepDark[i];
+        a.text[i]     = light ? textLight[i]   : textDark[i];
+        a.iconText[i] = light ? iconLight[i]   : iconDark[i];
+        a.accent[i]   = light ? accentLight[i] : accentDark[i];
+    }
+}
+
+// 0 = sombre, 1 = clair : le choix « automatique » suit Windows.
+static int EffectiveTheme() {
+    int choice = Config::Theme();
+    if (choice == 2) return Config::WindowsPrefersLight() ? 1 : 0;
+    return choice == 1 ? 1 : 0;
+}
+
+// Applique le thème retenu à toutes les zones. Au démarrage (force=false),
+// ne repeint que si le thème effectif diffère de celui appliqué la dernière
+// fois : des couleurs réglées à la main dans le panneau d'une zone survivent
+// ainsi au redémarrage. Un changement de thème explicite (ou Windows qui
+// bascule en mode automatique) reprend la main sur toutes les zones.
+static void SyncTheme(bool force) {
+    int effective = EffectiveTheme();
+    if (!force && effective == Config::AppliedTheme()) return;
+    for (auto& f : g_fences) {
+        ApplyPalette(f->GetRender().Appearance(), effective == 1);
+        f->GetRender().RebuildStyles();
+        f->Redraw();
+    }
+    Config::SetAppliedTheme(effective);
+}
+
 // One place for fence creation (tray menu and a fence's own context menu):
 // default size scaled to the display DPI, then parked with the others when
 // the desktop icons are hidden.
@@ -195,6 +249,11 @@ static void CreateFence(int x, int y) {
                   L"Nouvelle zone",
                   x, y, (int)(300 * s), (int)(220 * s) };
     g_fences.push_back(std::make_unique<FenceWindow>(fd));
+    // The ctor starts from the dark defaults; give the new zone the palette
+    // currently in force so it matches its neighbours immediately.
+    ApplyPalette(g_fences.back()->GetRender().Appearance(), EffectiveTheme() == 1);
+    g_fences.back()->GetRender().RebuildStyles();
+    g_fences.back()->Redraw();
     if (g_floating) {
         // Created while the other zones are lifted: join them on top instead
         // of slipping back into the desktop tree.
@@ -344,13 +403,25 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
             g.id, g.label);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)gridMenu, L"Grille d'alignement");
 
+    // Global theme: one choice for every zone, persisted in config.json.
+    HMENU themeMenu = CreatePopupMenu();
+    int themeChoice = Config::Theme();
+    AppendMenuW(themeMenu, MF_STRING | (themeChoice == 0 ? MF_CHECKED : 0),
+        130, L"Sombre");
+    AppendMenuW(themeMenu, MF_STRING | (themeChoice == 1 ? MF_CHECKED : 0),
+        131, L"Clair");
+    AppendMenuW(themeMenu, MF_STRING | (themeChoice == 2 ? MF_CHECKED : 0),
+        132, L"Automatique (suit Windows)");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)themeMenu, L"Thème");
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 105, L"À propos d'openFences");
     AppendMenuW(menu, MF_STRING, 102, L"Quitter");
 
     // Fluent glyph icons, by menu position (0 New Fence, 1 Hide/Show All
     // Fences, 2 Keep On Top, 3 Hide/Show Desktop Icons, 4 separator,
-    // 5 Start with Windows, 6 Alignment Grid, 7 separator, 8 About, 9 Exit).
+    // 5 Start with Windows, 6 Alignment Grid, 7 Theme, 8 separator,
+    // 9 About, 10 Exit).
     // The set owns the HBITMAPs until the menu interaction below has fully
     // returned (MIIM_BITMAP is by reference).
     GlyphBitmapSet glyphs;
@@ -368,8 +439,8 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         icon(1, g_allHidden ? MenuGlyph::Eye : MenuGlyph::EyeOff);
         icon(3, MenuGlyph::Grid);
         icon(5, MenuGlyph::Rocket);
-        icon(8, MenuGlyph::Info);
-        icon(9, MenuGlyph::Power);
+        icon(9, MenuGlyph::Info);
+        icon(10, MenuGlyph::Power);
     }
 
     SetForegroundWindow(hwnd);
@@ -403,6 +474,11 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     } else if (cmd >= 120 && cmd <= 123) {
         static const int px[] = { 0, 10, 20, 40 };
         Config::SetSnapGrid(px[cmd - 120]);
+    } else if (cmd >= 130 && cmd <= 132) {
+        int choice = cmd - 130;
+        int before = Config::Theme();
+        Config::SetTheme(choice);
+        if (choice != before) SyncTheme(true);
     } else if (cmd == 105) {
         ShowAboutDialog(hwnd);
     } else if (cmd == 102) {
@@ -534,6 +610,10 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // own timer-2 — without this the frosted glass keeps showing stale
         // wallpaper pixels after a resolution switch.
         for (auto& f : g_fences) f->ScheduleBackdropRefresh();
+        // Windows switched between light and dark: only matters when the
+        // global theme follows Windows (SyncTheme is a no-op otherwise).
+        if (lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0)
+            SyncTheme(false);
         return 0;
     case WM_TIMER:
         if (wp == 2) {   // desktop icon-size watcher
@@ -732,6 +812,12 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
             CopyFileW(cfgPath.c_str(), (cfgPath + L".bad").c_str(), FALSE);
         Config::SaveNow();
     }
+
+    // Bring the zones in line with the saved global theme. When nothing
+    // changed since the last run this is a no-op, so hand-tuned per-zone
+    // colors are kept; when the theme was switched (or Windows changed while
+    // in "automatic") every zone is repainted with the new palette.
+    SyncTheme(false);
 
     // If explorer's icons are hidden right now (we restarted, or the user
     // hid them before launching us), park immediately instead of sitting

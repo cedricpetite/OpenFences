@@ -22,6 +22,12 @@ json g_orphans = json::array();
 // App-wide alignment grid for fence moves (96-DPI design pixels, 0 = off).
 int g_snapGrid = 20;
 
+// Global theme: the user's choice (0 dark, 1 light, 2 follow Windows) and the
+// palette actually applied last time (0/1). Keeping the two apart lets the
+// startup pass leave hand-tuned per-fence colors alone when nothing changed.
+int g_theme = 0;
+int g_appliedTheme = 0;
+
 // Full path of the running executable. Grows the buffer until the API stops
 // truncating: MAX_PATH is not a real limit on modern Windows, and a truncated
 // path would point the settings file at the wrong directory.
@@ -84,6 +90,14 @@ json SaveFence(FenceWindow& f) {
     jf["collapsed"] = f.IsCollapsed();
     jf["bg"]        = { app.bg[0], app.bg[1], app.bg[2], app.bg[3] };
     jf["titleColor"]= { app.title[0], app.title[1], app.title[2], app.title[3] };
+    // The rest of the palette is written too: the global theme changes it,
+    // and a restart with the same theme must not fall back to the dark
+    // defaults for text/accents while keeping a light background.
+    jf["borderColor"]  = { app.border[0], app.border[1], app.border[2], app.border[3] };
+    jf["sepColor"]     = { app.sep[0], app.sep[1], app.sep[2], app.sep[3] };
+    jf["textColor"]    = { app.text[0], app.text[1], app.text[2], app.text[3] };
+    jf["iconTextColor"]= { app.iconText[0], app.iconText[1], app.iconText[2], app.iconText[3] };
+    jf["accentColor"]  = { app.accent[0], app.accent[1], app.accent[2], app.accent[3] };
     jf["titleAlign"]= app.titleAlign;
     jf["displayMode"]= app.displayMode;
     jf["source"]    = ToUtf8(d.sourceFolder);
@@ -132,6 +146,11 @@ void LoadFence(const json& jf) {
     FenceAppearance& app = f->GetRender().Appearance();
     GetColor4(jf, "bg", app.bg);
     GetColor4(jf, "titleColor", app.title);
+    GetColor4(jf, "borderColor", app.border);
+    GetColor4(jf, "sepColor", app.sep);
+    GetColor4(jf, "textColor", app.text);
+    GetColor4(jf, "iconTextColor", app.iconText);
+    GetColor4(jf, "accentColor", app.accent);
     // config.json is user-editable: clamp every metric the renderer divides
     // by or hands to DirectWrite, so a hand-edited 0 can never crash it.
     app.titleAlign = std::clamp(jf.value("titleAlign", app.titleAlign), 0, 2);
@@ -214,6 +233,8 @@ bool SaveNow() {
     j["version"]  = 1;
     j["hideAll"]  = g_allHidden;
     j["snapGrid"] = g_snapGrid;
+    j["theme"]    = g_theme;
+    j["appliedTheme"] = g_appliedTheme;
     json fences = json::array();
     for (const auto& f : g_fences)
         fences.push_back(SaveFence(*f));
@@ -292,6 +313,10 @@ bool LoadApp() {
     // only a MISSING file triggers the defaults, so honor it.
     try { g_allHidden = j.value("hideAll", false); } catch (const json::exception&) {}
     try { g_snapGrid = j.value("snapGrid", g_snapGrid); } catch (const json::exception&) {}
+    try { g_theme = j.value("theme", g_theme); } catch (const json::exception&) {}
+    try { g_appliedTheme = j.value("appliedTheme", g_appliedTheme); } catch (const json::exception&) {}
+    g_theme = std::clamp(g_theme, 0, 2);
+    g_appliedTheme = std::clamp(g_appliedTheme, 0, 1);
     if (g_allHidden)
         for (auto& f : g_fences) f->Hide();
     return true;
@@ -343,6 +368,37 @@ void SetAutoStart(bool enable) {
         RegDeleteValueW(key, L"openFences");   // absent = disabled
     }
     RegCloseKey(key);
+}
+
+int Theme() { return g_theme; }
+
+int AppliedTheme() { return g_appliedTheme; }
+
+void SetTheme(int choice) {
+    choice = std::clamp(choice, 0, 2);
+    if (choice == g_theme) return;
+    g_theme = choice;
+    MarkDirty();
+}
+
+void SetAppliedTheme(int effective) {
+    effective = std::clamp(effective, 0, 1);
+    if (effective == g_appliedTheme) return;
+    g_appliedTheme = effective;
+    MarkDirty();
+}
+
+bool WindowsPrefersLight() {
+    DWORD value = 0;
+    DWORD cb = sizeof(value);
+    // Missing value (older builds, stripped profiles) means the dark default
+    // the app has always shipped with; only a real 1 switches to light.
+    if (RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &cb)
+            != ERROR_SUCCESS)
+        return false;
+    return value != 0;
 }
 
 } // namespace Config

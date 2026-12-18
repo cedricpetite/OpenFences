@@ -4,6 +4,23 @@ Toutes les modifications notables de l'application sont consignées dans ce
 fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
 le numéro de version affiché est celui de `cpp/src/version.h`.
 
+## [Non publié]
+
+### Ajouté
+
+- **Thème global** : « Thème » dans le menu du tray propose Sombre, Clair ou
+  Automatique (suit le réglage clair/sombre de Windows). Le choix s'applique
+  à toutes les zones d'un coup ; en mode automatique, un changement de thème
+  Windows est suivi en direct (`WM_SETTINGCHANGE`). La palette claire inverse
+  texte, voile, bordure, séparateur, surbrillance, chevron et boîte de
+  recherche ; le panneau de renommage et la barre de recherche s'adaptent au
+  thème. `config.json` gagne les clés `theme` et `appliedTheme` (défauts :
+  sombre) et sauvegarde désormais toute la palette par zone
+  (`borderColor`, `sepColor`, `textColor`, `iconTextColor`, `accentColor`),
+  les fichiers existants restant compatibles. Au démarrage, les couleurs
+  ne sont réappliquées que si le thème effectif a changé : des réglages
+  manuels par zone survivent au redémarrage.
+
 ## [0.10.0] — 2026-12-17
 
 ### Ajouté

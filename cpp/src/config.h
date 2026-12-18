@@ -49,4 +49,19 @@ void SetAutoStart(bool enable);
 int  SnapGrid();
 void SetSnapGrid(int designPx);   // persists via the debounced save
 
+/// Thème global appliqué à toutes les zones : 0 = sombre, 1 = clair,
+/// 2 = automatique (suit le réglage clair/sombre de Windows).
+///
+/// `AppliedTheme` retient le thème réellement appliqué la dernière fois
+/// (0 ou 1). Il sert de garde au démarrage : si le thème effectif n'a pas
+/// changé, les couleurs personnalisées d'une zone ne sont pas écrasées.
+int  Theme();
+int  AppliedTheme();
+void SetTheme(int choice);                 // 0/1/2, persisted on the debounce
+void SetAppliedTheme(int effective);       // 0/1, persisted on the debounce
+
+/// True when Windows itself is set to the light app theme
+/// (HKCU\...\Themes\Personalize\AppsUseLightTheme). Read-only.
+bool WindowsPrefersLight();
+
 } // namespace Config

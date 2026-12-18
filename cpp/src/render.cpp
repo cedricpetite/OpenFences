@@ -205,20 +205,27 @@ bool RenderContext::CreateBrushes() {
         }
     }
 
+    // Overlay tints (top-edge highlight, collapse chevron, hover plate) are
+    // white on the dark palette and near-black on the light one, so they stay
+    // visible whichever palette the global theme applied.
+    const float ink = IsLightTheme() ? 0.0f : 1.0f;
+
     // Top-edge highlight strip. Cached here because a live marquee / drag
     // repaints every mouse move — the redraw path must not allocate.
     m_d2dTarget->CreateSolidColorBrush(
-        D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f), &m_topHiBrush);
+        D2D1::ColorF(ink, ink, ink, IsLightTheme() ? 0.05f : 0.07f),
+        &m_topHiBrush);
 
     // Collapse chevron. Idle color is deliberately dimmer than the title
     // text (it is a control, not content); DrawFence brightens it on hover
     // and dims it on press via SetColor — no per-frame brush allocation.
     m_d2dTarget->CreateSolidColorBrush(
-        D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.62f), &m_chevronBrush);
+        D2D1::ColorF(ink, ink, ink, 0.62f), &m_chevronBrush);
     // Caption-button style hover/press plate behind the chevron; alpha is
     // tuned per state (hover vs press) with SetColor at draw time.
     m_d2dTarget->CreateSolidColorBrush(
-        D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), &m_chevronPlate);
+        D2D1::ColorF(ink, ink, ink, IsLightTheme() ? 0.06f : 0.08f),
+        &m_chevronPlate);
     return true;
 }
 
@@ -719,6 +726,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
     // path still allocates nothing.
     auto drawChevron = [&](bool isCollapsed) {
         if (!m_chevronPath || !m_chevronBrush) return;
+        const float ink = IsLightTheme() ? 0.0f : 1.0f;
         float cy = th * 0.5f;
         // Caption-button style plate under hover/press.
         if ((chevronHover || chevronDown) && m_chevronPlate) {
@@ -726,13 +734,14 @@ bool RenderContext::DrawFence(const std::wstring& title,
             D2D1_ROUNDED_RECT plate{
                 {w - th + inset, inset, w - inset, th - inset},
                 th * 0.16f, th * 0.16f};
-            m_chevronPlate->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f,
-                chevronDown ? 0.05f : 0.08f));
+            const float plateBase = IsLightTheme() ? 0.06f : 0.08f;
+            m_chevronPlate->SetColor(D2D1::ColorF(ink, ink, ink,
+                chevronDown ? plateBase * 0.65f : plateBase));
             ctx.FillRoundedRectangle(plate, m_chevronPlate.p);
         }
         const float alpha = chevronDown ? 0.75f
                           : (chevronHover ? 0.93f : 0.62f);
-        m_chevronBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, alpha));
+        m_chevronBrush->SetColor(D2D1::ColorF(ink, ink, ink, alpha));
         const float sw = (std::max)(1.6f, th * 0.055f);
         // Collapsed: mirror the (upward) path about the title-bar midline.
         // Row-vector matrices: A * B applies A first.
@@ -749,8 +758,13 @@ bool RenderContext::DrawFence(const std::wstring& title,
         D2D1_ROUNDED_RECT rr{{0, 0, w, h}, r, r};
         if (m_backdropBrush) ctx.FillRoundedRectangle(rr, m_backdropBrush.p);
         if (renaming) {
+            // Edit highlight: dark blue behind white title text on the dark
+            // palette, pale blue behind the dark text on the light one.
+            const bool light = IsLightTheme();
             CComPtr<ID2D1SolidColorBrush> eb;
-            ctx.CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.22f, 0.42f, 0.92f), &eb);
+            ctx.CreateSolidColorBrush(D2D1::ColorF(
+                light ? 0.80f : 0.10f, light ? 0.88f : 0.22f,
+                light ? 1.00f : 0.42f, 0.92f), &eb);
             ctx.FillRoundedRectangle(rr, eb.p);
         } else {
             ctx.FillRoundedRectangle(rr, m_titleBrush.p);
@@ -786,7 +800,11 @@ bool RenderContext::DrawFence(const std::wstring& title,
     CComPtr<ID2D1SolidColorBrush> eb;
     ID2D1Brush* titleFill = m_titleBrush.p;
     if (renaming) {
-        ctx.CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.22f, 0.42f, 0.92f), &eb);
+        // Same edit highlight as the collapsed pill, tuned per palette.
+        const bool light = IsLightTheme();
+        ctx.CreateSolidColorBrush(D2D1::ColorF(
+            light ? 0.80f : 0.10f, light ? 0.88f : 0.22f,
+            light ? 1.00f : 0.42f, 0.92f), &eb);
         if (eb) titleFill = eb.p;
     }
     if (m_titleBarPath) ctx.FillGeometry(m_titleBarPath.p, titleFill);
@@ -821,20 +839,23 @@ bool RenderContext::DrawFence(const std::wstring& title,
         float sh = m_app.searchH;
         bodyTop = th + sh;
         float sx = 8.0f, sy = th + 4.0f, sw = w - 16.0f, sbh = sh - 8.0f;
+        // Search chrome is tinted with the title ink: white on dark, dark on
+        // light, so the box and magnifier stay readable in both palettes.
+        const float ink = IsLightTheme() ? 0.0f : 1.0f;
 
         // Field background
         D2D1_ROUNDED_RECT sbox{ {sx, sy, sx + sw, sy + sbh}, 4.0f, 4.0f };
         CComPtr<ID2D1SolidColorBrush> sb;
-        ctx.CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f), &sb);
+        ctx.CreateSolidColorBrush(D2D1::ColorF(ink, ink, ink, 0.07f), &sb);
         if (sb) ctx.FillRoundedRectangle(sbox, sb.p);
         CComPtr<ID2D1SolidColorBrush> se;
-        ctx.CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &se);
+        ctx.CreateSolidColorBrush(D2D1::ColorF(ink, ink, ink, 0.10f), &se);
         if (se) ctx.DrawRoundedRectangle(sbox, se.p, 1.0f);
 
         // Magnifier icon (circle + handle)
         float mgCx = sx + 14.0f, mgCy = sy + sbh * 0.5f, mgR = 5.0f;
         CComPtr<ID2D1SolidColorBrush> mgb;
-        ctx.CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.35f), &mgb);
+        ctx.CreateSolidColorBrush(D2D1::ColorF(ink, ink, ink, 0.35f), &mgb);
         if (mgb) {
             D2D1_ELLIPSE mgEllipse{ {mgCx, mgCy}, mgR, mgR };
             ctx.DrawEllipse(mgEllipse, mgb.p, 1.5f);
@@ -850,7 +871,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
         D2D1_RECT_F stxt{ tx, sy, sx + sw - 8.0f, sy + sbh };
         if (view->searchText->empty()) {
             CComPtr<ID2D1SolidColorBrush> phb;
-            ctx.CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.25f), &phb);
+            ctx.CreateSolidColorBrush(D2D1::ColorF(ink, ink, ink, 0.25f), &phb);
             const wchar_t* kSearchHint = L"Rechercher\u2026";
             if (phb) ctx.DrawText(kSearchHint, (UINT32)wcslen(kSearchHint),
                 m_listFormat.p, stxt, phb.p, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -876,7 +897,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
         if (view->caretOn) {
             float cx = tx + m_searchTextW + 1.0f;
             CComPtr<ID2D1SolidColorBrush> cb;
-            ctx.CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.7f), &cb);
+            ctx.CreateSolidColorBrush(D2D1::ColorF(ink, ink, ink, 0.7f), &cb);
             if (cb) ctx.FillRectangle(
                 D2D1_RECT_F{ cx, sy + 4.0f, cx + 1.5f, sy + sbh - 4.0f }, cb.p);
         }
@@ -984,7 +1005,9 @@ bool RenderContext::DrawFence(const std::wstring& title,
                                            cx + cellW - 2.0f, clipTop + clipH - 1.0f},
                                           cellR * 0.5f, cellR * 0.5f};
                     CComPtr<ID2D1SolidColorBrush> bgB, bdB;
-                    ctx.CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.12f, 0.15f, 0.96f), &bgB);
+                    ctx.CreateSolidColorBrush(IsLightTheme()
+                        ? D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.96f)
+                        : D2D1::ColorF(0.11f, 0.12f, 0.15f, 0.96f), &bgB);
                     ctx.CreateSolidColorBrush(D2D1::ColorF(
                         m_app.accent[0], m_app.accent[1], m_app.accent[2], 0.9f), &bdB);
                     if (bgB) ctx.FillRoundedRectangle(box, bgB.p);
@@ -1006,7 +1029,10 @@ bool RenderContext::DrawFence(const std::wstring& title,
                             pw = tm.width;
                         }
                         CComPtr<ID2D1SolidColorBrush> cb;
-                        ctx.CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f), &cb);
+                        ctx.CreateSolidColorBrush(D2D1::ColorF(
+                            IsLightTheme() ? 0.0f : 1.0f,
+                            IsLightTheme() ? 0.0f : 1.0f,
+                            IsLightTheme() ? 0.0f : 1.0f, 0.85f), &cb);
                         if (cb) ctx.FillRectangle(D2D1_RECT_F{
                             tx + pw, clipTop + 2.0f, tx + pw + 1.5f,
                             clipTop + clipH - 2.0f}, cb.p);
@@ -1079,7 +1105,9 @@ bool RenderContext::DrawFence(const std::wstring& title,
                                            bx + textW + 3.0f, textRect.top + textH + 1.5f},
                                           cellR * 0.5f, cellR * 0.5f};
                     CComPtr<ID2D1SolidColorBrush> bgB, bdB;
-                    ctx.CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.12f, 0.15f, 0.96f), &bgB);
+                    ctx.CreateSolidColorBrush(IsLightTheme()
+                        ? D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.96f)
+                        : D2D1::ColorF(0.11f, 0.12f, 0.15f, 0.96f), &bgB);
                     ctx.CreateSolidColorBrush(D2D1::ColorF(
                         m_app.accent[0], m_app.accent[1], m_app.accent[2], 0.9f), &bdB);
                     if (bgB) ctx.FillRoundedRectangle(box, bgB.p);
@@ -1104,7 +1132,10 @@ bool RenderContext::DrawFence(const std::wstring& title,
                         }
                         float caretX = cx + (cellW - textW) * 0.5f + pw;
                         CComPtr<ID2D1SolidColorBrush> cb;
-                        ctx.CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f), &cb);
+                        ctx.CreateSolidColorBrush(D2D1::ColorF(
+                            IsLightTheme() ? 0.0f : 1.0f,
+                            IsLightTheme() ? 0.0f : 1.0f,
+                            IsLightTheme() ? 0.0f : 1.0f, 0.85f), &cb);
                         if (cb) ctx.FillRectangle(D2D1_RECT_F{
                             caretX, textRect.top + 1.0f, caretX + 1.5f,
                             textRect.top + textH + 1.0f}, cb.p);

@@ -54,6 +54,9 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   avec trois tailles de grille (fine, moyenne, grande) ou désactivation : les
   zones s'alignent proprement en lignes et en colonnes.
 - **Verre dépoli** : flou du fond du bureau, teinte et bordure réglables.
+- **Thème global** sombre, clair ou automatique (suit le réglage clair/sombre
+  de Windows) : appliqué à toutes les zones d'un coup depuis le menu du tray,
+  et suivi en direct en mode automatique.
 - **Panneau d'apparence** par zone : couleurs de fond et de barre de titre
   (palettes prédéfinies ou personnalisées), opacité, police et taille,
   alignement du titre, hauteur de la barre de titre, mode d'affichage
@@ -116,6 +119,7 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   - Démarrer avec Windows
   - Grille d'alignement : désactivée, petite (10 px), moyenne (20 px) ou
     grande (40 px)
+  - Thème : sombre, clair ou automatique (suit Windows)
   - À propos d'openFences : version, lien du dépôt GitHub
   - Quitter
 
@@ -142,8 +146,8 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
 
 Portable : la configuration est enregistrée dans **`config.json`**, à côté de
 `openfences.exe`. Elle contient la disposition des zones, leur apparence, leurs
-icônes, l'éventuel dossier associé et les préférences globales (grille
-d'alignement, état de masquage). Une sauvegarde atomique évite toute
+icônes, l'éventuel dossier associé et les préférences globales (thème
+d'apparence, grille d'alignement, état de masquage). Une sauvegarde atomique évite toute
 corruption ; un fichier illisible est ignoré et l'application repart de zéro
 plutôt que de refuser de démarrer.
 

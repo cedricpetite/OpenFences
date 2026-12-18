@@ -136,6 +136,13 @@ public:
 
     UINT Width()  const { return m_width; }
     UINT Height() const { return m_height; }
+    /// True when the title text is dark, i.e. the light palette is active.
+    /// Overlay tints (top highlight, chevron, hover plates) invert with it.
+    bool IsLightTheme() const {
+        return 0.2126f * m_app.text[0] + 0.7152f * m_app.text[1]
+             + 0.0722f * m_app.text[2] < 0.5f;
+    }
+
     FenceAppearance& Appearance() { return m_app; }
 
     // Raw access for custom drawing (the settings panel paints its own UI).
