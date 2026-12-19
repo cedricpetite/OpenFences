@@ -18,6 +18,10 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
   sélectionne tout le texte sans réinitialiser le brouillon en cours. `Ctrl+A`
   est également pris en charge : la frappe remplace la sélection et Retour
   arrière l'efface. La surbrillance suit la largeur et l'alignement réels du titre.
+  Un simple clic positionne désormais le curseur à l'index le plus proche grâce
+  à DirectWrite, avec insertion, suppression et navigation clavier à cet index.
+  Cliquer dans la zone en cours de renommage ne l'annule plus et ne déclenche
+  plus son détachement au premier plan.
 - **Premier plan au clic dans une zone** : un clic gauche détache toutes les
   zones du bureau comme le fait le tray, place la zone cliquée au-dessus des
   autres fenêtres et lui donne le focus. Le clic du tray les ramène sur le bureau.

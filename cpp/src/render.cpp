@@ -358,7 +358,8 @@ void RenderContext::RebuildStyles() {
     m_bgBrush.Release(); m_titleBrush.Release(); m_sepBrush.Release();
     m_textBrush.Release(); m_iconTextBrush.Release(); m_accentBrush.Release();
     m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
-    m_titleSelText.clear();
+    m_titleLayout.Release();
+    m_titleLayoutText.clear();
     m_borderGradBrush.Release(); m_topHiBrush.Release();
     m_marqueeFillBrush.Release(); m_marqueeEdgeBrush.Release();
     m_chevronBrush.Release(); m_chevronPlate.Release();
@@ -706,6 +707,70 @@ bool RenderContext::BeginDraw() {
 }
 bool RenderContext::EndDraw() { return m_d2dTarget && SUCCEEDED(m_d2dTarget->EndDraw()); }
 
+D2D1_RECT_F RenderContext::TitleTextRect() const {
+    const float w = (float)m_width;
+    const float th = m_app.titleH;
+    const float pad = 14.0f;
+    const float right = (m_app.titleAlign == 0) ? (w - th) : (w - th - pad);
+    return D2D1_RECT_F{ pad, 0.0f, right, th };
+}
+
+IDWriteTextLayout* RenderContext::EnsureTitleLayout(const std::wstring& text) {
+    const D2D1_RECT_F rect = TitleTextRect();
+    if (m_titleLayout && text == m_titleLayoutText &&
+        rect.left == m_titleLayoutRect.left && rect.top == m_titleLayoutRect.top &&
+        rect.right == m_titleLayoutRect.right && rect.bottom == m_titleLayoutRect.bottom)
+        return m_titleLayout.p;
+    m_titleLayout.Release();
+    m_titleLayoutText = text;
+    m_titleLayoutRect = rect;
+    if (!m_dwFactory || !m_titleFormat) return nullptr;
+    m_dwFactory->CreateTextLayout(text.c_str(), (UINT32)text.size(), m_titleFormat.p,
+        (std::max)(1.0f, rect.right - rect.left),
+        (std::max)(1.0f, rect.bottom - rect.top), &m_titleLayout);
+    return m_titleLayout.p;
+}
+
+float RenderContext::TitleCaretXFromLayout(IDWriteTextLayout* layout,
+        const std::wstring& text, size_t caret) const {
+    const D2D1_RECT_F rect = m_titleLayoutRect;
+    auto fallback = [&]() {
+        if (m_app.titleAlign == 1) return (rect.left + rect.right) * 0.5f;
+        if (m_app.titleAlign == 2) return rect.right;
+        return rect.left;
+    };
+    if (!layout || text.empty()) return fallback();
+    caret = (std::min)(caret, text.size());
+    const bool atEnd = caret == text.size();
+    const UINT32 index = (UINT32)(atEnd ? caret - 1 : caret);
+    float x = 0.0f, y = 0.0f;
+    DWRITE_HIT_TEST_METRICS metrics = {};
+    if (FAILED(layout->HitTestTextPosition(index, atEnd ? TRUE : FALSE,
+                                           &x, &y, &metrics)))
+        return fallback();
+    return rect.left + x;
+}
+
+float RenderContext::TitleCaretX(const std::wstring& text, size_t caret) {
+    return TitleCaretXFromLayout(EnsureTitleLayout(text), text, caret);
+}
+
+int RenderContext::TitleCaretFromX(const std::wstring& text, float x) {
+    IDWriteTextLayout* layout = EnsureTitleLayout(text);
+    if (text.empty()) return 0;
+    if (!layout) return (int)text.size();
+    int best = 0;
+    float bestDistance = 1e30f;
+    for (size_t i = 0; i <= text.size(); i++) {
+        const float distance = fabsf(x - TitleCaretXFromLayout(layout, text, i));
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
 bool RenderContext::DrawFence(const std::wstring& title,
                                const std::vector<IconEntry>& icons,
                                bool renaming, bool dragOver, bool collapsed,
@@ -764,27 +829,28 @@ bool RenderContext::DrawFence(const std::wstring& title,
         if (!selectAll) {
             ctx.DrawText(title.c_str(), (UINT32)title.size(), m_titleFormat.p,
                 textRect, m_textBrush.p, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (view && view->titleCaret >= 0) {
+                const float inset = (std::min)(2.0f, th * 0.15f);
+                float caretX = TitleCaretX(title, (size_t)view->titleCaret);
+                caretX = (std::max)(textRect.left,
+                    (std::min)(caretX, textRect.right - 1.5f));
+                ctx.FillRectangle(D2D1_RECT_F{
+                    caretX, textRect.top + inset,
+                    caretX + 1.5f, textRect.bottom - inset}, m_textBrush.p);
+            }
             return;
         }
-        if (title != m_titleSelText) {
-            m_titleSelText = title;
-            m_titleSelWidth = 0.0f;
-            if (!title.empty()) {
-                // Largeur de repli si DirectWrite refuse exceptionnellement la
-                // mise en page ; elle n'est recalculée qu'au changement de texte.
-                m_titleSelWidth = textRect.right - textRect.left;
-                CComPtr<IDWriteTextLayout> layout;
-                if (SUCCEEDED(m_dwFactory->CreateTextLayout(title.c_str(),
-                        (UINT32)title.size(), m_titleFormat.p,
-                        textRect.right - textRect.left, th, &layout)) && layout) {
-                    DWRITE_TEXT_METRICS tm = {};
-                    layout->GetMetrics(&tm);
-                    if (tm.width > 0.0f) m_titleSelWidth = tm.width;
-                }
+        const float maxW = textRect.right - textRect.left;
+        float textW = title.empty() ? 0.0f : maxW;
+        if (!title.empty()) {
+            IDWriteTextLayout* layout = EnsureTitleLayout(title);
+            if (layout) {
+                DWRITE_TEXT_METRICS tm = {};
+                layout->GetMetrics(&tm);
+                if (tm.width > 0.0f) textW = tm.width;
             }
         }
-        const float maxW = textRect.right - textRect.left;
-        const float textW = (std::min)(m_titleSelWidth, maxW);
+        textW = (std::min)(textW, maxW);
         float left = textRect.left;
         float right = left + textW;
         if (m_app.titleAlign == 1) {
@@ -833,12 +899,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
             if (m_topHiPath) ctx.FillGeometry(m_topHiPath.p, m_topHiBrush.p);
             else ctx.FillRectangle(D2D1_RECT_F{0, 0, w, 1.5f}, m_topHiBrush.p);
         }
-        // Left-aligned titles get a left inset only; center/right-aligned
-        // ones get symmetric insets so the alignment reads correctly within
-        // the visible title region (right edge stops before the chevron box).
-        const float pad = 14.0f;
-        float tr = (m_app.titleAlign == 0) ? (w - th) : (w - th - pad);
-        drawTitleText(D2D1_RECT_F{pad, 0, tr, th});
+        drawTitleText(TitleTextRect());
         drawChevron(true);
         if (m_borderGradBrush) ctx.DrawRoundedRectangle(rr, m_borderGradBrush.p, 1.0f);
         return true;
@@ -881,10 +942,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
 
     // ── Title text (right edge leaves room for the collapse chevron) ──
     {
-        const float pad = 14.0f;
-        float tr = (m_app.titleAlign == 0) ? (w - th) : (w - th - pad);
-        D2D1_RECT_F textRect{pad, 0, tr, th};
-        drawTitleText(textRect);
+        drawTitleText(TitleTextRect());
     }
 
     // ── Collapse chevron ──
@@ -1325,7 +1383,8 @@ bool RenderContext::Resize(UINT w, UINT h) {
     m_bgBrush.Release(); m_titleBrush.Release(); m_sepBrush.Release();
     m_textBrush.Release(); m_iconTextBrush.Release(); m_accentBrush.Release();
     m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
-    m_titleSelText.clear();
+    m_titleLayout.Release();
+    m_titleLayoutText.clear();
     m_borderGradBrush.Release(); m_topHiBrush.Release();
     m_marqueeFillBrush.Release(); m_marqueeEdgeBrush.Release();
     m_chevronBrush.Release(); m_chevronPlate.Release();

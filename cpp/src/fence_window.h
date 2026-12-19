@@ -298,6 +298,7 @@ private:
     // selected icon (which stays selected when the title is clicked).
     bool m_titleFocus = false;
     std::wstring m_renameBuf;
+    size_t m_titleRenameCaret = 0;
     bool m_titleRenameSelectAll = false;
     int  m_renameIcon = -1;           // icon being renamed (-1 = none)
     std::wstring m_iconRenameBuf;     // base name (extension kept separately)

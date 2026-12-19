@@ -86,6 +86,7 @@ struct FenceViewState {
     int renameCaret = -1;
     // Titre de zone : tout le texte est sélectionné pendant le renommage.
     bool titleSelectAll = false;
+    int titleCaret = -1;             // index d'insertion, ou -1 si masqué
 };
 
 class RenderContext {
@@ -153,6 +154,11 @@ public:
     bool HasBackdrop() const { return m_backdropBrush.p != nullptr; }
     ID2D1BitmapBrush* BackdropBrush() const { return m_backdropBrush.p; }
 
+    // Position du curseur du titre en coordonnées client et index le plus
+    // proche d'un clic. La mise en page DirectWrite est partagée avec le rendu.
+    float TitleCaretX(const std::wstring& text, size_t caret);
+    int TitleCaretFromX(const std::wstring& text, float x);
+
 private:
     bool CreateBrushes();
     bool CreateTextFormats();
@@ -160,6 +166,10 @@ private:
     void BuildTitleBarPaths();
     bool CopyWicToDib();
     bool CreateDibDC();
+    D2D1_RECT_F TitleTextRect() const;
+    IDWriteTextLayout* EnsureTitleLayout(const std::wstring& text);
+    float TitleCaretXFromLayout(IDWriteTextLayout* layout, const std::wstring& text,
+                                size_t caret) const;
     void ScaleAppearance();   // grow 96-DPI design metrics to physical pixels
     ID2D1Bitmap* LoadFileIcon(const std::wstring& filePath);
     // Extract one glyph from a shell image list. Returns null when the list
@@ -187,8 +197,9 @@ private:
     CComPtr<ID2D1SolidColorBrush> m_topHiBrush;
     CComPtr<ID2D1SolidColorBrush> m_textBrush, m_iconTextBrush, m_accentBrush;
     CComPtr<ID2D1SolidColorBrush> m_titleSelBrush, m_titleSelTextBrush;
-    std::wstring m_titleSelText;
-    float m_titleSelWidth = 0.0f;
+    CComPtr<IDWriteTextLayout> m_titleLayout;
+    std::wstring m_titleLayoutText;
+    D2D1_RECT_F m_titleLayoutRect = {};
     // Rubber-band marquee (accent color, light fill / stronger edge). Cached
     // because a live band repaints on every mouse move — no per-frame brushes.
     CComPtr<ID2D1SolidColorBrush> m_marqueeFillBrush, m_marqueeEdgeBrush;

@@ -92,7 +92,10 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   double-clic ouvre l'élément sans passer en renommage. Pendant le renommage
   du titre d'une zone, un double-clic sur le titre sélectionne tout le texte
   sans effacer le brouillon ; `Ctrl+A` fait de même et la frappe suivante
-  remplace la sélection.
+  remplace la sélection. Un simple clic positionne le curseur à l'endroit cliqué ;
+  l'insertion, Retour arrière, Suppr, les flèches, Début et Fin fonctionnent à
+  cet index. Cliquer dans la zone en cours de renommage ne la fait pas quitter
+  ni ne déclenche son passage au premier plan.
 - **Raccourci global** `Ctrl+Maj+H` : masquer/afficher les icônes du bureau.
 
 ### 🔄 Bureau et premier plan

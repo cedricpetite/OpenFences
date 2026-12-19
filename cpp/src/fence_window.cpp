@@ -676,9 +676,7 @@ void FenceWindow::Hide() { m_appHidden = true;  ShowWindow(m_hwnd, SW_HIDE); }
 
 void FenceWindow::Redraw() {
     ClampListScroll();
-    std::wstring displayTitle = m_renaming
-        ? (m_renameBuf + ((m_cursorVisible && !m_titleRenameSelectAll) ? L"|" : L""))
-        : m_title;
+    std::wstring displayTitle = m_renaming ? m_renameBuf : m_title;
     // The marquee band only exists once the gesture passes the click
     // threshold — a plain click must not flash it.
     RECT marq = {};
@@ -694,6 +692,8 @@ void FenceWindow::Redraw() {
     view.caretOn    = m_searchFocused && m_cursorVisible;
     view.loading    = m_loading;
     view.titleSelectAll = m_renaming && m_titleRenameSelectAll;
+    view.titleCaret = (m_renaming && m_cursorVisible && !m_titleRenameSelectAll)
+        ? (int)m_titleRenameCaret : -1;
     std::wstring iconRenameDisplay;
     if (m_renameIcon >= 0) {
         iconRenameDisplay = m_iconRenameBuf + m_iconRenameExt;
@@ -2120,6 +2120,7 @@ void FenceWindow::TakeKeyboardFocus() {
 void FenceWindow::EnterRename() {
     m_renaming = true;
     m_renameBuf = m_title;
+    m_titleRenameCaret = m_renameBuf.size();
     m_titleRenameSelectAll = false;
     m_cursorVisible = true;
     m_cursorTimer = SetTimer(m_hwnd, 1, 530, nullptr);
@@ -2603,20 +2604,23 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // Le clic dans une zone reprend le mode « toutes au premier plan » du
         // tray. Envoi synchrone avant de créer un geste : le owner peut ainsi
         // détacher les zones sans invalider le drag qui va commencer.
-        if (Owner()) SendMessageW(Owner(), WM_FENCE_RAISE, (WPARAM)hwnd, 0);
+        if (Owner() && !self->m_renaming && self->m_renameIcon < 0)
+            SendMessageW(Owner(), WM_FENCE_RAISE, (WPARAM)hwnd, 0);
         int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
         // Clicking anywhere on the fence claims the keyboard: F2 renames the
         // selection, Ctrl+C/X/V move icons around.
         self->TakeKeyboardFocus();
         self->m_titleFocus = false;
         if (self->m_renaming && my < (int)self->m_render->Appearance().titleH) {
-            // Un simple clic dans le titre termine la sélection sans quitter
-            // le renommage ni déplacer la zone.
-            if (self->m_titleRenameSelectAll) {
-                self->m_titleRenameSelectAll = false;
-                self->m_cursorVisible = true;
-                self->Redraw();
-            }
+            // Le clic positionne le curseur à l'index de caractère le plus
+            // proche, sans quitter le renommage ni déplacer la zone.
+            int arrowL = (int)(self->m_render->Width() - self->m_render->Appearance().titleH);
+            if (mx >= arrowL) return 0;
+            self->m_titleRenameCaret = (size_t)self->m_render->TitleCaretFromX(
+                self->m_renameBuf, (float)mx);
+            self->m_titleRenameSelectAll = false;
+            self->m_cursorVisible = true;
+            self->Redraw();
             return 0;
         }
 
@@ -3070,6 +3074,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!self->m_renaming) self->EnterRename();
             // Ne pas rappeler EnterRename ici : le brouillon en cours doit
             // survivre au double-clic qui sélectionne tout le texte.
+            self->m_titleRenameCaret = self->m_renameBuf.size();
             self->m_titleRenameSelectAll = true;
             self->m_cursorVisible = false;
             self->Redraw();
@@ -3477,10 +3482,14 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (self && self->m_renaming && wp >= 32) {
             if (self->m_titleRenameSelectAll) {
                 self->m_renameBuf.clear();
+                self->m_titleRenameCaret = 0;
                 self->m_titleRenameSelectAll = false;
-                self->m_cursorVisible = true;
             }
-            self->m_renameBuf += (wchar_t)wp;
+            if (self->m_titleRenameCaret > self->m_renameBuf.size())
+                self->m_titleRenameCaret = self->m_renameBuf.size();
+            self->m_renameBuf.insert(self->m_titleRenameCaret, 1, (wchar_t)wp);
+            self->m_titleRenameCaret++;
+            self->m_cursorVisible = true;
             self->Redraw();
         } else if (self && self->m_renameIcon >= 0 && wp >= 32) {
             if (self->m_iconRenamePristine) {
@@ -3513,19 +3522,48 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // pendant un geste ; seul le relâchement souris termine cette phase.
         if (self && self->HasActiveGesture()) return 0;
         if (self && self->m_renaming) {
-            if (wp == VK_RETURN)  { self->ExitRename(true); }
-            if (wp == VK_ESCAPE)  { self->ExitRename(false); }
-            if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            auto& buf = self->m_renameBuf;
+            auto& caret = self->m_titleRenameCaret;
+            if (caret > buf.size()) caret = buf.size();
+            if (wp == VK_RETURN) {
+                self->ExitRename(true);
+            } else if (wp == VK_ESCAPE) {
+                self->ExitRename(false);
+            } else if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                caret = buf.size();
                 self->m_titleRenameSelectAll = true;
                 self->m_cursorVisible = false;
                 self->Redraw();
-            } else if ((wp == VK_BACK || wp == VK_DELETE) && self->m_titleRenameSelectAll) {
-                self->m_renameBuf.clear();
+            } else if (wp == VK_LEFT) {
+                if (self->m_titleRenameSelectAll) { caret = 0; self->m_titleRenameSelectAll = false; }
+                else if (caret > 0) caret--;
+                self->m_cursorVisible = true;
+                self->Redraw();
+            } else if (wp == VK_RIGHT) {
+                if (self->m_titleRenameSelectAll) { caret = buf.size(); self->m_titleRenameSelectAll = false; }
+                else if (caret < buf.size()) caret++;
+                self->m_cursorVisible = true;
+                self->Redraw();
+            } else if (wp == VK_HOME || wp == VK_END) {
+                caret = wp == VK_HOME ? 0 : buf.size();
                 self->m_titleRenameSelectAll = false;
                 self->m_cursorVisible = true;
                 self->Redraw();
-            } else if (wp == VK_BACK && !self->m_renameBuf.empty()) {
-                self->m_renameBuf.pop_back();
+            } else if (wp == VK_BACK) {
+                if (self->m_titleRenameSelectAll) {
+                    buf.clear(); caret = 0; self->m_titleRenameSelectAll = false;
+                } else if (caret > 0) {
+                    buf.erase(caret - 1, 1); caret--;
+                }
+                self->m_cursorVisible = true;
+                self->Redraw();
+            } else if (wp == VK_DELETE) {
+                if (self->m_titleRenameSelectAll) {
+                    buf.clear(); caret = 0; self->m_titleRenameSelectAll = false;
+                } else if (caret < buf.size()) {
+                    buf.erase(caret, 1);
+                }
+                self->m_cursorVisible = true;
                 self->Redraw();
             }
         } else if (self && self->m_renameIcon >= 0) {
