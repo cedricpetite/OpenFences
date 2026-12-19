@@ -172,6 +172,10 @@ bool RenderContext::CreateBrushes() {
     b(m_app.text,     &m_textBrush);
     b(m_app.iconText, &m_iconTextBrush);
     b(m_app.accent,   &m_accentBrush);
+    m_d2dTarget->CreateSolidColorBrush(D2D1::ColorF(0.2f, 0.45f, 0.9f, 0.9f),
+        &m_titleSelBrush);
+    m_d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
+        &m_titleSelTextBrush);
     // Rubber-band marquee: accent rgb like the selection plate, light fill +
     // stronger edge. Created once here (never per frame) because a live band
     // repaints on every mouse move.
@@ -353,6 +357,8 @@ void RenderContext::RebuildStyles() {
     // to run on every slider tick for live preview.
     m_bgBrush.Release(); m_titleBrush.Release(); m_sepBrush.Release();
     m_textBrush.Release(); m_iconTextBrush.Release(); m_accentBrush.Release();
+    m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
+    m_titleSelText.clear();
     m_borderGradBrush.Release(); m_topHiBrush.Release();
     m_marqueeFillBrush.Release(); m_marqueeEdgeBrush.Release();
     m_chevronBrush.Release(); m_chevronPlate.Release();
@@ -753,6 +759,60 @@ bool RenderContext::DrawFence(const std::wstring& title,
         ctx.SetTransform(D2D1::Matrix3x2F::Identity());
     };
 
+    auto drawTitleText = [&](const D2D1_RECT_F& textRect) {
+        const bool selectAll = renaming && view && view->titleSelectAll;
+        if (!selectAll) {
+            ctx.DrawText(title.c_str(), (UINT32)title.size(), m_titleFormat.p,
+                textRect, m_textBrush.p, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            return;
+        }
+        if (title != m_titleSelText) {
+            m_titleSelText = title;
+            m_titleSelWidth = 0.0f;
+            if (!title.empty()) {
+                // Largeur de repli si DirectWrite refuse exceptionnellement la
+                // mise en page ; elle n'est recalculée qu'au changement de texte.
+                m_titleSelWidth = textRect.right - textRect.left;
+                CComPtr<IDWriteTextLayout> layout;
+                if (SUCCEEDED(m_dwFactory->CreateTextLayout(title.c_str(),
+                        (UINT32)title.size(), m_titleFormat.p,
+                        textRect.right - textRect.left, th, &layout)) && layout) {
+                    DWRITE_TEXT_METRICS tm = {};
+                    layout->GetMetrics(&tm);
+                    if (tm.width > 0.0f) m_titleSelWidth = tm.width;
+                }
+            }
+        }
+        const float maxW = textRect.right - textRect.left;
+        const float textW = (std::min)(m_titleSelWidth, maxW);
+        float left = textRect.left;
+        float right = left + textW;
+        if (m_app.titleAlign == 1) {
+            left = textRect.left + (maxW - textW) * 0.5f;
+            right = left + textW;
+        } else if (m_app.titleAlign == 2) {
+            right = textRect.right;
+            left = right - textW;
+        }
+        const float inset = (std::min)(2.0f, th * 0.15f);
+        D2D1_RECT_F selection{
+            (std::max)(textRect.left, left - inset), textRect.top + inset,
+            (std::min)(textRect.right, right + inset), textRect.bottom - inset
+        };
+        if (m_titleSelBrush) {
+            m_titleSelBrush->SetColor(D2D1::ColorF(
+                m_app.accent[0], m_app.accent[1], m_app.accent[2], 0.90f));
+            ctx.FillRectangle(selection, m_titleSelBrush.p);
+        }
+        ID2D1Brush* ink = m_textBrush.p;
+        if (m_titleSelTextBrush) {
+            m_titleSelTextBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+            ink = m_titleSelTextBrush.p;
+        }
+        ctx.DrawText(title.c_str(), (UINT32)title.size(), m_titleFormat.p,
+            textRect, ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+
     // ── Collapsed: the whole window is the title bar (one rounded pill) ──
     if (collapsed) {
         D2D1_ROUNDED_RECT rr{{0, 0, w, h}, r, r};
@@ -778,8 +838,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
         // the visible title region (right edge stops before the chevron box).
         const float pad = 14.0f;
         float tr = (m_app.titleAlign == 0) ? (w - th) : (w - th - pad);
-        ctx.DrawText(title.c_str(), (UINT32)title.size(), m_titleFormat.p,
-            D2D1_RECT_F{pad, 0, tr, th}, m_textBrush.p, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        drawTitleText(D2D1_RECT_F{pad, 0, tr, th});
         drawChevron(true);
         if (m_borderGradBrush) ctx.DrawRoundedRectangle(rr, m_borderGradBrush.p, 1.0f);
         return true;
@@ -825,9 +884,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
         const float pad = 14.0f;
         float tr = (m_app.titleAlign == 0) ? (w - th) : (w - th - pad);
         D2D1_RECT_F textRect{pad, 0, tr, th};
-        ctx.DrawText(title.c_str(), (UINT32)title.size(),
-            m_titleFormat.p, textRect, m_textBrush.p,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        drawTitleText(textRect);
     }
 
     // ── Collapse chevron ──
@@ -1267,6 +1324,8 @@ bool RenderContext::Resize(UINT w, UINT h) {
     m_backdropBmp.Release();
     m_bgBrush.Release(); m_titleBrush.Release(); m_sepBrush.Release();
     m_textBrush.Release(); m_iconTextBrush.Release(); m_accentBrush.Release();
+    m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
+    m_titleSelText.clear();
     m_borderGradBrush.Release(); m_topHiBrush.Release();
     m_marqueeFillBrush.Release(); m_marqueeEdgeBrush.Release();
     m_chevronBrush.Release(); m_chevronPlate.Release();

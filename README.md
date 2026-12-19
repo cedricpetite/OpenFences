@@ -39,7 +39,10 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
 - **Zones sur le bureau** : créez autant de zones que vous voulez, déplacez-les,
   redimensionnez-les, repliez-les ou renommez-les.
 - **Glisser-déposer** depuis le bureau, l'Explorateur ou une autre zone
-  (fichiers, dossiers, raccourcis et éléments shell comme « Ce PC »).
+  (fichiers, dossiers, raccourcis et éléments shell comme « Ce PC »). Vers une
+  zone normale, les fichiers restent à leur emplacement ; vers une zone associée
+  à un dossier, ils y sont déplacés sans écraser les homonymes. En cas de drop
+  partiel, seules les références réellement acceptées quittent la zone source.
 - **Association d'un dossier** : une zone peut afficher le contenu d'un dossier
   et le **surveiller en direct** (tout changement y est répercuté).
 - **Tri** par nom, date de modification, type ou taille, avec **tri automatique
@@ -65,7 +68,9 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   « Nouveau » hérité du bureau (ou du dossier associé), supprimer la zone,
   trier par (nom, date, taille, type), associer ou dissocier un dossier.
   Sur un élément : menu shell habituel, « Retirer de la zone » (les fichiers
-  restent intacts) ou « Supprimer » (corbeille, avec confirmation).
+  restent intacts) ou « Supprimer » (corbeille, avec confirmation et avertissement
+  si Windows ne peut pas recycler le fichier). La suppression ne cible que les
+  icônes visibles actuellement présentes dans la zone.
 - **Menus contextuels Fluent** dessinés maison, à l'aspect Windows 11.
 
 ### ⌨️ Utilisation
@@ -79,12 +84,21 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   après un clic sur la barre de titre), `Suppr` pour retirer, `Échap` pour
   désélectionner.
 - **Annuler / rétablir** : `Ctrl+Z` et `Ctrl+Y` pour les éditions d'icônes
-  (retrait, collage, renommage, déplacement).
-- **Renommage rapide** : second clic sur une entrée déjà sélectionnée, ou `F2`.
+  (retrait, collage, renommage, déplacement). Les raccourcis sont suspendus
+  pendant un geste ; une vraie opération sur des fichiers invalide l'historique
+  au lieu de laisser croire qu'elle peut être annulée par un instantané.
+- **Renommage explicite** : un simple clic sur une entrée déjà sélectionnée ne
+  déclenche plus le renommage ; utilisez `F2` ou le menu contextuel. Un
+  double-clic ouvre l'élément sans passer en renommage. Pendant le renommage
+  du titre d'une zone, un double-clic sur le titre sélectionne tout le texte
+  sans effacer le brouillon ; `Ctrl+A` fait de même et la frappe suivante
+  remplace la sélection.
 - **Raccourci global** `Ctrl+Maj+H` : masquer/afficher les icônes du bureau.
 
 ### 🔄 Bureau et premier plan
 
+- **Clic gauche dans une zone** : toutes les zones passent au premier plan,
+  comme avec le clic sur l'icône du tray, et la zone cliquée reçoit le focus.
 - **Clic gauche sur l'icône du tray** : bascule les zones entre le bureau et
   le premier plan. Un second clic les renvoie sur le bureau.
 - **Montée transitoire** : par défaut, les zones soulevées restent de simples

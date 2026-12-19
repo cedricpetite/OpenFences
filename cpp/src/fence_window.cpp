@@ -27,6 +27,18 @@ static const float kGridPad = 4.0f;
 // exclusive app-wide: selecting in one fence clears the others.
 static std::vector<FenceWindow*> s_liveFences;
 
+static LONG s_nestedOperations = 0;
+struct NestedOperationGuard {
+    NestedOperationGuard() { FenceWindow::BeginNestedOperation(); }
+    ~NestedOperationGuard() { FenceWindow::EndNestedOperation(); }
+};
+
+bool FenceWindow::IsNestedOperationActive() {
+    return InterlockedCompareExchange(&s_nestedOperations, 0, 0) > 0;
+}
+void FenceWindow::BeginNestedOperation() { InterlockedIncrement(&s_nestedOperations); }
+void FenceWindow::EndNestedOperation() { InterlockedDecrement(&s_nestedOperations); }
+
 // Process is DPI-aware (see main.cpp), so this returns the real scale factor
 static float DpiScale() {
     HDC h = GetDC(nullptr);
@@ -121,6 +133,9 @@ static UINT s_cfShellIdList = 0;
 // after DoDragDrop returns to tell a move to another fence (remove from the
 // source) apart from a drop back onto itself (the icon stays).
 static HWND s_lastDropHwnd = nullptr;
+// Chemins réellement acceptés par la dernière cible : la source ne retire
+// jamais un élément dont le drop a échoué.
+static std::vector<std::wstring> s_lastDropAcceptedPaths;
 
 // App-wide icon clipboard: Ctrl+C/X fill it from the selection, Ctrl+V pastes
 // it into the focused fence. Entries are snapshots - a cut keeps the source
@@ -205,6 +220,10 @@ static void ApplySnapshots(const std::vector<IconSnapshot>& snaps) {
 }
 
 static void Undo() {
+    // Un instantané remplace les vecteurs d'icônes : il ne doit jamais le faire
+    // pendant qu'un geste conserve des index dans ces vecteurs.
+    for (const FenceWindow* f : s_liveFences)
+        if (f->HasActiveGesture()) return;
     if (s_undoStack.empty()) return;
     UndoRecord rec = std::move(s_undoStack.back());
     s_undoStack.pop_back();
@@ -214,6 +233,8 @@ static void Undo() {
 }
 
 static void Redo() {
+    for (const FenceWindow* f : s_liveFences)
+        if (f->HasActiveGesture()) return;
     if (s_redoStack.empty()) return;
     UndoRecord rec = std::move(s_redoStack.back());
     s_redoStack.pop_back();
@@ -222,10 +243,15 @@ static void Redo() {
     Config::MarkDirty();
 }
 
-void FenceWindow::ClearTransientState() {
+static void InvalidateUndoHistory() {
+    // Les instantanés ne représentent plus l'état réel des fichiers.
     s_undoStack.clear();
     s_redoStack.clear();
     s_pendingDragUndo.clear();
+}
+
+void FenceWindow::ClearTransientState() {
+    InvalidateUndoHistory();
     s_iconClipboard.entries.clear();
     s_iconClipboard.cut = false;
     s_iconClipboard.source = nullptr;
@@ -329,15 +355,27 @@ public:
 
     STDMETHOD(DragEnter)(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) {
         m_over = HasShellDropFormat(pDataObj);
-        *pdwEffect = m_over ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
-        if (m_over) {
-            auto* self = (FenceWindow*)GetWindowLongPtr(m_hwnd, GWLP_USERDATA);
-            if (self) self->SetDragOver(true);
-        }
+        auto* self = (FenceWindow*)GetWindowLongPtr(m_hwnd, GWLP_USERDATA);
+        // Une zone normale ne déplace aucun fichier : COPY évite que l'Explorateur
+        // supprime la source. Une zone mappée effectue, elle, un vrai MOVE.
+        DWORD effect = self && self->IsMapped() ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        DWORD allowed = *pdwEffect;
+        DWORD negotiated = m_over ? (allowed & effect) : DROPEFFECT_NONE;
+        *pdwEffect = negotiated;
+        m_over = negotiated != DROPEFFECT_NONE;
+        if (self) self->SetDragOver(m_over);
         return S_OK;
     }
     STDMETHOD(DragOver)(DWORD, POINTL, DWORD* pdwEffect) {
-        *pdwEffect = m_over ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+        auto* self = (FenceWindow*)GetWindowLongPtr(m_hwnd, GWLP_USERDATA);
+        DWORD effect = self && self->IsMapped() ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        DWORD allowed = *pdwEffect;
+        DWORD negotiated = m_over ? (allowed & effect) : DROPEFFECT_NONE;
+        *pdwEffect = negotiated;
+        if (negotiated == DROPEFFECT_NONE) {
+            m_over = false;
+            if (self) self->SetDragOver(false);
+        }
         return S_OK;
     }
     STDMETHOD(DragLeave)() {
@@ -349,9 +387,16 @@ public:
     STDMETHOD(Drop)(IDataObject* pDataObj, DWORD, POINTL pt, DWORD* pdwEffect) {
         m_over = false;
         s_lastDropHwnd = m_hwnd;
+        s_lastDropAcceptedPaths.clear();
         auto* self = (FenceWindow*)GetWindowLongPtr(m_hwnd, GWLP_USERDATA);
         if (!self) { *pdwEffect = DROPEFFECT_NONE; return S_OK; }
         self->SetDragOver(false);
+        const DWORD negotiated = *pdwEffect;
+        const DWORD desiredEffect = self->IsMapped() ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        if ((negotiated & desiredEffect) == 0) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
 
         POINT dropPt = { pt.x, pt.y };
         ScreenToClient(m_hwnd, &dropPt);
@@ -359,6 +404,7 @@ public:
 
         std::wstring destFolder = self->SourceFolder();
         int moved = 0;
+        int attempted = 0;
         bool handled = false;
 
         // CF_HDROP first: Explorer and our own fences both hand over plain
@@ -370,23 +416,27 @@ public:
         if (SUCCEEDED(pDataObj->GetData(&fmt, &med))) {
             HDROP hdrop = (HDROP)med.hGlobal;
             UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+            attempted = (int)count;
             for (UINT i = 0; i < count; i++) {
                 wchar_t path[MAX_PATH];
                 if (!DragQueryFileW(hdrop, i, path, MAX_PATH)) continue;
                 handled = true;
                 if (!destFolder.empty()) {
-                    // A mapped fence mirrors the folder: the listing is the
-                    // only truth, so a move that could not happen must not
-                    // leave a phantom icon behind.
-                    if (MoveIntoFolder(path, destFolder)) moved++;
+                    if (MoveIntoFolder(path, destFolder)) {
+                        moved++;
+                        s_lastDropAcceptedPaths.push_back(path);
+                    }
                     continue;
                 }
                 self->AddIcon(DisplayLabelForPath(path), path, dx, dy);
+                s_lastDropAcceptedPaths.push_back(path);
             }
             ReleaseStgMedium(&med);
         }
 
         if (!handled) {
+            attempted = 0;
+            s_lastDropAcceptedPaths.clear();
             // Shell namespace objects (Ce PC, Corbeille) travel as PIDLs only.
             CComPtr<IShellItemArray> items;
             if (FAILED(SHCreateShellItemArrayFromDataObject(pDataObj, IID_PPV_ARGS(&items))) || !items) {
@@ -396,6 +446,7 @@ public:
 
             DWORD count = 0;
             items->GetCount(&count);
+            attempted = (int)count;
             for (DWORD i = 0; i < count; i++) {
                 CComPtr<IShellItem> item;
                 if (FAILED(items->GetItemAt(i, &item)) || !item) continue;
@@ -414,19 +465,28 @@ public:
                 }
                 if (displayName.empty()) displayName = parsePath;
 
-                // A mapped fence's icons are the folder listing, not a private
-                // list: the drop must really move the file in, otherwise the icon
-                // appears and then vanishes on the next re-enumeration.
                 if (!destFolder.empty()) {
-                    if (MoveIntoFolder(parsePath, destFolder)) moved++;
+                    if (MoveIntoFolder(parsePath, destFolder)) {
+                        moved++;
+                        s_lastDropAcceptedPaths.push_back(parsePath);
+                    }
                     continue;
                 }
                 self->AddIcon(displayName, parsePath, dx, dy);
+                s_lastDropAcceptedPaths.push_back(parsePath);
             }
         }
-        if (moved) self->RefreshFromSource();
+        if (moved) {
+            self->RefreshFromSource();
+            InvalidateUndoHistory();
+        }
 
-        *pdwEffect = DROPEFFECT_MOVE;
+        // Un drop partiel est signalé NONE aux sources externes pour qu'elles
+        // ne suppriment pas les originaux restants. Notre propre source utilise
+        // la liste acceptée ci-dessus et retire uniquement les succès.
+        bool complete = attempted == (int)s_lastDropAcceptedPaths.size();
+        *pdwEffect = !s_lastDropAcceptedPaths.empty() && complete
+                   ? desiredEffect : DROPEFFECT_NONE;
         return S_OK;
     }
 };
@@ -617,7 +677,7 @@ void FenceWindow::Hide() { m_appHidden = true;  ShowWindow(m_hwnd, SW_HIDE); }
 void FenceWindow::Redraw() {
     ClampListScroll();
     std::wstring displayTitle = m_renaming
-        ? (m_renameBuf + (m_cursorVisible ? L"|" : L""))
+        ? (m_renameBuf + ((m_cursorVisible && !m_titleRenameSelectAll) ? L"|" : L""))
         : m_title;
     // The marquee band only exists once the gesture passes the click
     // threshold — a plain click must not flash it.
@@ -633,6 +693,7 @@ void FenceWindow::Redraw() {
     view.searchText = IsMapped() ? &m_searchText : nullptr;
     view.caretOn    = m_searchFocused && m_cursorVisible;
     view.loading    = m_loading;
+    view.titleSelectAll = m_renaming && m_titleRenameSelectAll;
     std::wstring iconRenameDisplay;
     if (m_renameIcon >= 0) {
         iconRenameDisplay = m_iconRenameBuf + m_iconRenameExt;
@@ -653,6 +714,7 @@ void FenceWindow::Redraw() {
 
 void FenceWindow::SetIcons(const std::vector<IconEntry>& entries) {
     m_icons = entries;
+    PruneSelectionToIcons();
     // The visibility bitmap is indexed by icon index: keep it sized with the
     // list or hit-testing would read past its end.
     if (SearchActive()) RebuildFilter();
@@ -719,7 +781,9 @@ int FenceWindow::HitTestIcon(int mx, int my) const {
 // not drop the selection, so no selection state may hang off indexes.
 static bool ContainsPath(const std::vector<std::wstring>& paths,
                          const std::wstring& path) {
-    return std::find(paths.begin(), paths.end(), path) != paths.end();
+    return std::find_if(paths.begin(), paths.end(), [&](const std::wstring& p) {
+        return lstrcmpiW(p.c_str(), path.c_str()) == 0;
+    }) != paths.end();
 }
 
 bool FenceWindow::IsPathSelected(const std::wstring& path) const {
@@ -741,6 +805,41 @@ void FenceWindow::SelectOnly(int idx) {
     m_selectedPaths.clear();
     if (idx >= 0 && idx < (int)m_icons.size())
         m_selectedPaths.push_back(m_icons[idx].path);
+}
+
+void FenceWindow::PruneSelectionToIcons(bool visibleOnly) {
+    auto present = [this, visibleOnly](const std::wstring& path) {
+        for (int i = 0; i < (int)m_icons.size(); i++)
+            if (lstrcmpiW(m_icons[i].path.c_str(), path.c_str()) == 0)
+                return !visibleOnly || IconVisible(i);
+        return false;
+    };
+    m_selectedPaths.erase(
+        std::remove_if(m_selectedPaths.begin(), m_selectedPaths.end(),
+                       [&](const std::wstring& p) { return !present(p); }),
+        m_selectedPaths.end());
+    if (!m_selAnchorPath.empty() && !present(m_selAnchorPath))
+        m_selAnchorPath.clear();
+    // Toute réorganisation peut avoir déplacé l'index survolé.
+    m_hoverIcon = -1;
+}
+
+void FenceWindow::SelectVisibleRange(int anchorIdx, int targetIdx) {
+    if (!IconVisible(targetIdx)) return;
+    if (!IconVisible(anchorIdx)) {
+        SelectOnly(targetIdx);
+        m_selAnchorPath = m_icons[targetIdx].path;
+        return;
+    }
+    int a = CellOf(m_icons[anchorIdx]);
+    int b = CellOf(m_icons[targetIdx]);
+    if (a > b) std::swap(a, b);
+    m_selectedPaths.clear();
+    for (int i = 0; i < (int)m_icons.size(); i++) {
+        if (!IconVisible(i)) continue;
+        int c = CellOf(m_icons[i]);
+        if (c >= a && c <= b) m_selectedPaths.push_back(m_icons[i].path);
+    }
 }
 
 int FenceWindow::SelectedIndex() const {
@@ -802,7 +901,8 @@ void FenceWindow::ScrollIconIntoView(int idx) {
     if (app.displayMode != 1) return;
     float rowH = app.iconSize * 2.6f;
     float contentH = (float)m_render->Height() - ContentTop();
-    float rowTop = m_icons[idx].y;
+    // Le défilement est relatif au corps de la zone, pas à son coin supérieur.
+    float rowTop = m_icons[idx].y - ContentTop();
     if (rowTop < m_listScroll)
         m_listScroll = rowTop;
     else if (rowTop + rowH > m_listScroll + contentH)
@@ -858,18 +958,10 @@ void FenceWindow::NavigateIcons(int vk, bool extend) {
     if (target < 0) return;
 
     if (extend && !m_selAnchorPath.empty()) {
-        // Row-major range from the anchor, same rule as Shift+click.
         int ai = -1;
         for (int i = 0; i < (int)m_icons.size(); i++)
-            if (m_icons[i].path == m_selAnchorPath) { ai = i; break; }
-        int a = ai >= 0 ? CellOf(m_icons[ai]) : CellOf(m_icons[target]);
-        int b = CellOf(m_icons[target]);
-        if (a > b) std::swap(a, b);
-        m_selectedPaths.clear();
-        for (const auto& e : m_icons) {
-            int c = CellOf(e);
-            if (c >= a && c <= b) m_selectedPaths.push_back(e.path);
-        }
+            if (lstrcmpiW(m_icons[i].path.c_str(), m_selAnchorPath.c_str()) == 0) { ai = i; break; }
+        SelectVisibleRange(ai, target);
     } else {
         SelectOnly(target);
         m_selAnchorPath = m_icons[target].path;
@@ -1192,9 +1284,11 @@ void FenceWindow::SettleDragGroup() {
     if (moved) CommitUndo(L"Déplacer", std::move(s_pendingDragUndo));
     s_pendingDragUndo.clear();
     Redraw();
+    if (m_refreshPending) RefreshFromSource();
 }
 
 void FenceWindow::BeginShellDrag() {
+    NestedOperationGuard nestedGuard;
     std::vector<std::wstring> paths;
     paths.reserve(m_dragGroup.size());
     for (const auto& d : m_dragGroup)
@@ -1214,22 +1308,38 @@ void FenceWindow::BeginShellDrag() {
     CComPtr<IDataObject> dataObj;
     dataObj.Attach(new FenceDataObject(paths));
     FenceDropSource* src = new FenceDropSource();
-    DWORD effect = DROPEFFECT_MOVE;
+    DWORD effect = DROPEFFECT_NONE;
     s_lastDropHwnd = nullptr;
+    s_lastDropAcceptedPaths.clear();
     s_pendingDragUndo.clear();   // the capture settle below is not its own step
-    HRESULT hrDrag = DoDragDrop(dataObj, src, DROPEFFECT_MOVE, &effect);
+    HRESULT hrDrag = DoDragDrop(dataObj, src,
+                                DROPEFFECT_MOVE | DROPEFFECT_COPY, &effect);
     src->Release();
 
     // OLE took the mouse capture, so WM_CAPTURECHANGED already settled the
     // group; this is a no-op unless the drag loop never moved capture.
     SettleDragGroup();
-    // A failed DoDragDrop may leave `effect` untouched; only a successful
-    // drop outside this fence means the entries really left the zone.
-    if (SUCCEEDED(hrDrag) && effect == DROPEFFECT_MOVE && s_lastDropHwnd != m_hwnd)
-        RemoveIconsByPath(paths);
     FenceWindow* target = FenceFromHwnd(s_lastDropHwnd);
-    if (!target || !target->IsMapped())
-        CommitUndo(L"Déplacer", std::move(undo));
+    bool realFileOperation = false;
+    if (target && target != this) {
+        // Une cible openFences indique précisément les chemins acceptés, même
+        // lorsque le drop n'était que partiel.
+        if (!s_lastDropAcceptedPaths.empty()) {
+            realFileOperation = target->IsMapped();
+            RemoveIconsByPath(s_lastDropAcceptedPaths);
+        }
+    } else if (SUCCEEDED(hrDrag) && effect == DROPEFFECT_MOVE &&
+               s_lastDropHwnd != m_hwnd) {
+        // L'Explorateur a effectué le déplacement réel hors d'openFences.
+        realFileOperation = true;
+        RemoveIconsByPath(paths);
+    }
+    // Un instantané ne doit jamais prétendre annuler une opération fichier,
+    // et les anciens records ne doivent pas ressusciter des chemins déplacés.
+    if (realFileOperation) InvalidateUndoHistory();
+    else CommitUndo(L"Déplacer", std::move(undo));
+    s_lastDropAcceptedPaths.clear();
+    s_lastDropHwnd = nullptr;
 }
 
 void FenceWindow::RemoveIconsByPath(const std::vector<std::wstring>& paths) {
@@ -1282,6 +1392,7 @@ void FenceWindow::PasteClipboard() {
     auto undo = CaptureUndo(touched);
     std::wstring folder = SourceFolder();
     int moved = 0;
+    bool realFileOperation = false;
     std::vector<std::wstring> pastedFromCut;
     for (const auto& ce : s_iconClipboard.entries) {
         if (!folder.empty()) {
@@ -1290,10 +1401,12 @@ void FenceWindow::PasteClipboard() {
             if (s_iconClipboard.cut) {
                 if (MoveIntoFolder(ce.path, folder)) {
                     moved++;
+                    realFileOperation = true;
                     pastedFromCut.push_back(ce.path);
                 }
             } else if (CopyIntoFolder(ce.path, folder)) {
                 moved++;
+                realFileOperation = true;
             }
             continue;
         }
@@ -1317,15 +1430,46 @@ void FenceWindow::PasteClipboard() {
         s_iconClipboard.cut = false;
         s_iconClipboard.source = nullptr;
     }
-    CommitUndo(L"Coller", std::move(undo));
+    if (realFileOperation) InvalidateUndoHistory();
+    else CommitUndo(L"Coller", std::move(undo));
+}
+
+static std::wstring NormalizePathSeparators(std::wstring path) {
+    for (auto& ch : path) if (ch == L'/') ch = L'\\';
+    // Retirer les slash finaux redondants sans jamais retirer celui d'une
+    // racine de lecteur (C:\ ou \\?\C:\).
+    while (path.size() > 3 && path.back() == L'\\' &&
+           path[path.size() - 2] != L':')
+        path.pop_back();
+    return path;
+}
+
+static bool IsDirectChildPath(const std::wstring& folder, const std::wstring& path) {
+    std::wstring prefix = NormalizePathSeparators(folder);
+    std::wstring normalized = NormalizePathSeparators(path);
+    if (prefix.empty() || normalized.empty()) return false;
+    if (prefix.back() != L'\\') prefix.push_back(L'\\');
+    if (normalized.size() <= prefix.size() ||
+        _wcsnicmp(normalized.c_str(), prefix.c_str(), prefix.size()) != 0)
+        return false;
+    // L'énumération n'est pas récursive : un sous-dossier ne doit pas élargir
+    // la suppression à des chemins qui ne sont pas affichés dans la zone.
+    return wcschr(normalized.c_str() + prefix.size(), L'\\') == nullptr;
 }
 
 void FenceWindow::DeleteSelectedIcons() {
+    NestedOperationGuard nestedGuard;
     std::vector<std::wstring> paths;
-    paths.reserve(m_selectedPaths.size());
-    for (const auto& p : m_selectedPaths)
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES)
-            paths.push_back(p);
+    paths.reserve(m_icons.size());
+    // La sélection peut contenir d'anciens chemins après un mapping ou une
+    // actualisation. Seules les icônes actuellement affichées sont éligibles.
+    for (int i = 0; i < (int)m_icons.size(); i++) {
+        const auto& e = m_icons[i];
+        if (!IconVisible(i) || !IsPathSelected(e.path)) continue;
+        if (IsMapped() && !IsDirectChildPath(m_sourceFolder, e.path)) continue;
+        if (GetFileAttributesW(e.path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            paths.push_back(e.path);
+    }
     if (paths.empty()) return;
 
     std::wstring msg = paths.size() == 1
@@ -1346,14 +1490,20 @@ void FenceWindow::DeleteSelectedIcons() {
     op.hwnd   = owner;
     op.wFunc  = FO_DELETE;
     op.pFrom  = from.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-    if (SHFileOperationW(&op) != 0 || op.fAnyOperationsAborted) return;
-
-    // Drop only the icons whose file really left (locked files stay).
+    // FOF_ALLOWUNDO seul autorise Windows à supprimer définitivement si la
+    // corbeille est impossible : l'avertissement spécifique reste obligatoire.
+    op.fFlags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING |
+                FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    // Même si l'opération est interrompue après quelques suppressions, seuls
+    // les chemins réellement disparus sont retirés et invalident l'historique.
+    SHFileOperationW(&op);
     std::vector<std::wstring> gone;
     for (const auto& p : paths)
         if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) gone.push_back(p);
-    if (!gone.empty()) RemoveIconsByPath(gone);
+    if (!gone.empty()) {
+        RemoveIconsByPath(gone);
+        InvalidateUndoHistory();
+    }
 }
 
 bool FenceWindow::ConfirmRemoveFromZone(int count) {
@@ -1362,6 +1512,7 @@ bool FenceWindow::ConfirmRemoveFromZone(int count) {
         : L"Retirer cet élément de cette zone ?";
     msg += L"\n\nLes fichiers ne seront pas supprimés.";
     HWND owner = Owner() ? Owner() : m_hwnd;
+    NestedOperationGuard nestedGuard;
     return MessageBoxW(owner, msg.c_str(), L"openFences",
                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
 }
@@ -1731,6 +1882,9 @@ void FenceWindow::RebuildFilter() {
             }
         }
     }
+    // Un filtre ne doit pas laisser une suppression ou un drag porter sur des
+    // éléments que l'utilisateur ne voit plus.
+    PruneSelectionToIcons(true);
     RelayoutFiltered();
     Redraw();
 }
@@ -1861,6 +2015,7 @@ void FenceWindow::StopSourceWatch() {
 void FenceWindow::MapToFolder(const std::wstring& folderPath) {
     StopSourceWatch();
     ClearSearch();
+    m_refreshPending = false;
     m_sourceFolder = folderPath;
     if (folderPath.empty()) { Config::MarkDirty(); return; }
     EnumerateSourceFolder(false);
@@ -1871,17 +2026,21 @@ void FenceWindow::MapToFolder(const std::wstring& folderPath) {
 void FenceWindow::UnmapFolder() {
     StopSourceWatch();
     ClearSearch();
+    m_refreshPending = false;
     m_sourceFolder.clear();
     Config::MarkDirty();
 }
 
 void FenceWindow::RefreshFromSource() {
     if (m_sourceFolder.empty()) return;
-    // A live gesture or rename box works on icon indexes; re-enumerating
-    // would reorder them underneath it.
-    if (m_dragIcon >= 0 || m_moving || m_resizeMask || m_renaming || m_renameIcon >= 0) return;
+    // Une énumération pendant un geste invaliderait ses index. On conserve la
+    // demande et on la consommera à la fin du geste au lieu de la perdre.
+    if (HasActiveGesture() || m_renaming || m_renameIcon >= 0) {
+        m_refreshPending = true;
+        return;
+    }
+    m_refreshPending = false;
     EnumerateSourceFolder(true);
-    Redraw();
     Config::MarkDirty();
 }
 
@@ -1898,7 +2057,9 @@ void FenceWindow::EnumerateSourceFolder(bool keepPositions) {
     }
 
     std::vector<IconEntry> newIcons;
-    std::wstring searchPath = m_sourceFolder + L"\\*";
+    std::wstring basePath = NormalizePathSeparators(m_sourceFolder);
+    if (basePath.back() != L'\\') basePath.push_back(L'\\');
+    std::wstring searchPath = basePath + L"*";
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(searchPath.c_str(), &fd);
     if (hFind != INVALID_HANDLE_VALUE) {
@@ -1910,7 +2071,7 @@ void FenceWindow::EnumerateSourceFolder(bool keepPositions) {
 
             IconEntry e;
             e.name = fd.cFileName;
-            e.path = m_sourceFolder + L"\\" + fd.cFileName;
+            e.path = basePath + fd.cFileName;
             e.size = ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
             e.lastWrite = fd.ftLastWriteTime;
             e.isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -1938,6 +2099,8 @@ void FenceWindow::EnumerateSourceFolder(bool keepPositions) {
     // added or moved file lands in name order regardless of the column the
     // user last picked.
     if (m_autoSort) SortIconsByName();
+    PruneSelectionToIcons();
+    Redraw();
 }
 
 // Clicking a fence must also give it the keyboard: F2 then renames the
@@ -1957,6 +2120,7 @@ void FenceWindow::TakeKeyboardFocus() {
 void FenceWindow::EnterRename() {
     m_renaming = true;
     m_renameBuf = m_title;
+    m_titleRenameSelectAll = false;
     m_cursorVisible = true;
     m_cursorTimer = SetTimer(m_hwnd, 1, 530, nullptr);
     // A desktop child shares explorer's foreground; SetFocus can only reach
@@ -1969,6 +2133,7 @@ void FenceWindow::EnterRename() {
 void FenceWindow::ExitRename(bool commit) {
     if (!m_renaming) return;
     m_renaming = false;
+    m_titleRenameSelectAll = false;
     if (commit && m_renameBuf != m_title) {
         m_title = m_renameBuf;
         Config::MarkDirty();
@@ -1980,6 +2145,7 @@ void FenceWindow::ExitRename(bool commit) {
         s_focusAttachedThread = 0;
     }
     Redraw();
+    if (m_refreshPending) RefreshFromSource();
 }
 
 void FenceWindow::EnterIconRename(int idx) {
@@ -2036,6 +2202,7 @@ void FenceWindow::ExitIconRename(bool commit) {
         }
     }
     Redraw();
+    if (m_refreshPending) RefreshFromSource();
 }
 
 // Edge hit-test shared by WM_NCHITTEST (resize behavior) and cursor picking.
@@ -2224,6 +2391,14 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
         if (renameCmdId && deleteCmdId) break;
     }
 
+    // Sans identification certaine du verbe Supprimer, on ne peut garantir ni
+    // son retrait dans une zone normale ni notre confirmation dans une zone
+    // mappée. Le menu interne prend le relais plutôt que d'invoquer l'inconnu.
+    if (!deleteCmdId) {
+        DestroyMenu(menu);
+        return false;
+    }
+
     // The shell's delete only knows the clicked file. A mapped fence mirrors
     // a real folder, so swap it in place for our selection-wide delete
     // (explicit recycle-bin confirmation). An ordinary fence only holds
@@ -2335,7 +2510,10 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!display.empty())
                 self->AddIcon(display, path, dx, dy);
         }
-        if (moved) self->RefreshFromSource();
+        if (moved) {
+            self->RefreshFromSource();
+            InvalidateUndoHistory();
+        }
         DragFinish(hdrop);
         return 0;
     }
@@ -2422,12 +2600,25 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONDOWN: {
         if (!self) return 0;
+        // Le clic dans une zone reprend le mode « toutes au premier plan » du
+        // tray. Envoi synchrone avant de créer un geste : le owner peut ainsi
+        // détacher les zones sans invalider le drag qui va commencer.
+        if (Owner()) SendMessageW(Owner(), WM_FENCE_RAISE, (WPARAM)hwnd, 0);
         int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
         // Clicking anywhere on the fence claims the keyboard: F2 renames the
         // selection, Ctrl+C/X/V move icons around.
         self->TakeKeyboardFocus();
         self->m_titleFocus = false;
-        self->m_renamePress = false;
+        if (self->m_renaming && my < (int)self->m_render->Appearance().titleH) {
+            // Un simple clic dans le titre termine la sélection sans quitter
+            // le renommage ni déplacer la zone.
+            if (self->m_titleRenameSelectAll) {
+                self->m_titleRenameSelectAll = false;
+                self->m_cursorVisible = true;
+                self->Redraw();
+            }
+            return 0;
+        }
 
         // List-mode scrollbar hit test (before icon/chevron/move handling)
         float maxS = self->ListMaxScroll();
@@ -2508,10 +2699,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             std::wstring pressedPath = self->m_icons[hit].path;
             bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            // Snapshot BEFORE the selection below changes: only a press on
-            // the already-selected single icon arms rename on release.
-            bool wasOnlySelected = self->m_selectedPaths.size() == 1 &&
-                                   self->IsPathSelected(pressedPath);
             // Explorer selection rules: a plain press collapses to the icon
             // (unless it is already part of the selection, which is kept so
             // the whole group drags), Ctrl toggles one icon, Shift extends a
@@ -2519,34 +2706,24 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (shift && !self->m_selAnchorPath.empty()) {
                 int ai = -1;
                 for (int i = 0; i < (int)self->m_icons.size(); i++)
-                    if (self->m_icons[i].path == self->m_selAnchorPath) { ai = i; break; }
-                if (ai >= 0) {
-                    int a = self->CellOf(self->m_icons[ai]);
-                    int b = self->CellOf(self->m_icons[hit]);
-                    if (a > b) std::swap(a, b);
-                    self->m_selectedPaths.clear();
-                    for (const auto& e : self->m_icons) {
-                        int c = self->CellOf(e);
-                        if (c >= a && c <= b) self->m_selectedPaths.push_back(e.path);
-                    }
-                } else {
-                    self->SelectOnly(hit);
-                }
+                    if (lstrcmpiW(self->m_icons[i].path.c_str(), self->m_selAnchorPath.c_str()) == 0) { ai = i; break; }
+                self->SelectVisibleRange(ai, hit);
             } else if (ctrl) {
                 auto& sel = self->m_selectedPaths;
-                auto it = std::find(sel.begin(), sel.end(), pressedPath);
-                if (it != sel.end()) sel.erase(it);
-                else sel.push_back(pressedPath);
+                auto it = std::find_if(sel.begin(), sel.end(), [&](const std::wstring& p) {
+                    return lstrcmpiW(p.c_str(), pressedPath.c_str()) == 0;
+                });
+                if (it != sel.end()) {
+                    sel.erase(std::remove_if(sel.begin(), sel.end(), [&](const std::wstring& p) {
+                        return lstrcmpiW(p.c_str(), pressedPath.c_str()) == 0;
+                    }), sel.end());
+                } else sel.push_back(pressedPath);
                 self->m_selAnchorPath = pressedPath;
             } else {
                 if (!self->IsPathSelected(pressedPath)) self->SelectOnly(hit);
                 self->m_selAnchorPath = pressedPath;
             }
             if (!self->m_selectedPaths.empty()) self->ClaimSelection();
-            // Pressing the already-selected single icon arms rename on
-            // release (Explorer's second-click); a drag cancels it.
-            self->m_renamePress = !ctrl && !shift && wasOnlySelected;
-            self->m_renamePressPath = pressedPath;
             // Bring the WHOLE selection to the front so it draws above the
             // rest while dragging. That reorders the vector, so re-locate
             // every index by path afterwards.
@@ -2766,6 +2943,21 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 self->m_icons[d.idx].x = floorf(nx + 0.5f);   // whole pixels
                 self->m_icons[d.idx].y = floorf(ny + 0.5f);
             }
+            // Une mutation externe ne doit jamais laisser un ancien index être
+            // déréférencé. On abandonne le geste plutôt que de déplacer une
+            // icône qui ne correspond plus à celui qui avait été saisi.
+            if (self->m_dragIcon >= (int)self->m_icons.size()) {
+                self->m_dragIcon = -1;
+                self->m_dragHoverCell = -1;
+                self->m_dragGroup.clear();
+                self->m_dragExcludes.clear();
+                self->m_dragMoved = false;
+                s_pendingDragUndo.clear();
+                ReleaseCapture();
+                self->Redraw();
+                if (self->m_refreshPending) self->RefreshFromSource();
+                return 0;
+            }
             // Push-aside: whenever the pressed icon enters a new cell, sweep
             // every cell the group now covers — bystanders flow out of the
             // way mid-drag, along the row in the drag's direction.
@@ -2819,26 +3011,14 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // settle redraw paints the final frame.
             POINT p; GetCursorPos(&p); ScreenToClient(hwnd, &p);
             self->m_hoverIcon = self->HitTestIcon(p.x, p.y);
-            bool rename = self->m_renamePress && !self->m_dragMoved;
-            self->m_renamePress = false;
             self->SettleDragGroup();
-            if (rename) {
-                // Settle may have re-sorted the vector: relocate by path.
-                for (int i = 0; i < (int)self->m_icons.size(); i++)
-                    if (lstrcmpiW(self->m_icons[i].path.c_str(),
-                                  self->m_renamePressPath.c_str()) == 0) {
-                        self->SelectOnly(i);
-                        self->EnterIconRename(i);
-                        break;
-                    }
-            }
-            self->m_renamePressPath.clear();
         }
         bool geomChanged = self->m_moving || self->m_resizeMask;
         self->m_moving = false;
         self->m_resizeMask = 0;
         if (wasBusy) ReleaseCapture();
         if (geomChanged) Config::MarkDirty();   // fence moved / resized
+        if (self->m_refreshPending) self->RefreshFromSource();
         return 0;
     }
     case WM_CAPTURECHANGED: {
@@ -2852,7 +3032,6 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 self->Redraw();
             }
             if (self->m_dragIcon >= 0) self->SettleDragGroup();
-            self->m_renamePress = false;
             if (self->m_marquee) {
                 self->m_marquee = false;
                 self->m_marqueeMoved = false;
@@ -2863,6 +3042,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (self->m_moving || self->m_resizeMask) Config::MarkDirty();
             self->m_moving = false;
             self->m_resizeMask = 0;
+            if (self->m_refreshPending) self->RefreshFromSource();
         }
         return 0;
     }
@@ -2887,7 +3067,12 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // Ignore the collapse-arrow box so it doesn't trigger a rename
             int arrowL = (int)(self->m_render->Width() - self->m_render->Appearance().titleH);
             if (mx >= arrowL) return 0;
-            self->EnterRename();
+            if (!self->m_renaming) self->EnterRename();
+            // Ne pas rappeler EnterRename ici : le brouillon en cours doit
+            // survivre au double-clic qui sélectionne tout le texte.
+            self->m_titleRenameSelectAll = true;
+            self->m_cursorVisible = false;
+            self->Redraw();
             return 0;
         }
         // Search-box strip: no action on double-click
@@ -2901,6 +3086,10 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_RBUTTONUP: {
+        // Un menu ou une de ses commandes ne doit jamais réordonner les index
+        // pendant qu'un geste souris est actif.
+        if (self && self->HasActiveGesture()) return 0;
+        NestedOperationGuard nestedGuard;
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ClientToScreen(hwnd, &pt);
         POINT cli{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -2909,6 +3098,8 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int iconHit = -1;
         if (self && !self->m_icons.empty())
             iconHit = self->HitTestIcon(cli.x, cli.y);
+        std::wstring clickedPath;
+        if (self && iconHit >= 0) clickedPath = self->m_icons[iconHit].path;
 
         // Right-click selects too, so the menu appears over the selection
         // plate exactly like the Explorer desktop. A press on an icon that is
@@ -2929,8 +3120,9 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // Drop the removed path from the selection set so no entry
             // dangles pointing at a dead icon.
             auto& sel = self->m_selectedPaths;
-            sel.erase(std::remove(sel.begin(), sel.end(), self->m_icons[idx].path),
-                      sel.end());
+            sel.erase(std::remove_if(sel.begin(), sel.end(), [&](const std::wstring& p) {
+                return lstrcmpiW(p.c_str(), self->m_icons[idx].path.c_str()) == 0;
+            }), sel.end());
             self->m_icons.erase(self->m_icons.begin() + idx);
             if (self->m_hoverIcon == idx)      self->m_hoverIcon = -1;
             else if (self->m_hoverIcon > idx)  self->m_hoverIcon--;
@@ -2946,7 +3138,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // The menu runs a nested message loop: a folder watcher refresh
             // can reorder m_icons while it is open, so every post-menu action
             // re-locates the entry by path instead of trusting iconHit.
-            const std::wstring shellPath = self->m_icons[iconHit].path;
+            const std::wstring shellPath = clickedPath;
             const std::wstring shellName = self->m_icons[iconHit].name;
             auto indexOfPath = [&](const std::wstring& p) {
                 for (int i = 0; i < (int)self->m_icons.size(); i++)
@@ -2986,6 +3178,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     // If the shell command got rid of the file (e.g. Delete),
                     // don't leave a dangling icon behind in the fence.
                     if (GetFileAttributesW(shellPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        InvalidateUndoHistory();
                         int idx = indexOfPath(shellPath);
                         if (idx >= 0) eraseIcon(idx);
                     }
@@ -3143,8 +3336,10 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (n > 1) {
                         auto sel = self->m_selectedPaths;
                         self->RemoveIconsByPath(sel);
-                    } else {
-                        eraseIcon(iconHit);
+                    } else if (!clickedPath.empty()) {
+                        // Le watcher a pu réordonner la liste pendant le menu :
+                        // ne jamais réutiliser l'index d'avant la boucle modale.
+                        self->RemoveIconsByPath(std::vector<std::wstring>{ clickedPath });
                     }
                     CommitUndo(L"Retirer de la zone", std::move(undo));
                 }
@@ -3276,7 +3471,15 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_CHAR:
+        // La saisie ne doit pas reconfigurer le filtre ou déplacer les icônes
+        // pendant qu'un geste conserve leurs index.
+        if (self && self->HasActiveGesture()) return 0;
         if (self && self->m_renaming && wp >= 32) {
+            if (self->m_titleRenameSelectAll) {
+                self->m_renameBuf.clear();
+                self->m_titleRenameSelectAll = false;
+                self->m_cursorVisible = true;
+            }
             self->m_renameBuf += (wchar_t)wp;
             self->Redraw();
         } else if (self && self->m_renameIcon >= 0 && wp >= 32) {
@@ -3306,10 +3509,22 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_KEYDOWN:
+        // Suppr, F2, les flèches et les raccourcis éditoriaux sont suspendus
+        // pendant un geste ; seul le relâchement souris termine cette phase.
+        if (self && self->HasActiveGesture()) return 0;
         if (self && self->m_renaming) {
             if (wp == VK_RETURN)  { self->ExitRename(true); }
             if (wp == VK_ESCAPE)  { self->ExitRename(false); }
-            if (wp == VK_BACK && !self->m_renameBuf.empty()) {
+            if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                self->m_titleRenameSelectAll = true;
+                self->m_cursorVisible = false;
+                self->Redraw();
+            } else if ((wp == VK_BACK || wp == VK_DELETE) && self->m_titleRenameSelectAll) {
+                self->m_renameBuf.clear();
+                self->m_titleRenameSelectAll = false;
+                self->m_cursorVisible = true;
+                self->Redraw();
+            } else if (wp == VK_BACK && !self->m_renameBuf.empty()) {
                 self->m_renameBuf.pop_back();
                 self->Redraw();
             }
@@ -3381,7 +3596,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     wp == VK_HOME || wp == VK_END || wp == VK_PRIOR || wp == VK_NEXT)) {
             self->m_titleFocus = false;   // keyboard selection takes over F2
             self->NavigateIcons((int)wp, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
-        } else if (self && !self->m_searchFocused &&
+        } else if (self && !self->m_searchFocused && !self->HasActiveGesture() &&
                    (GetKeyState(VK_CONTROL) & 0x8000) &&
                    (wp == 'C' || wp == 'X' || wp == 'V' || wp == 'A' ||
                     wp == 'Z' || wp == 'Y')) {
@@ -3482,7 +3697,24 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DefWindowProc(hwnd, msg, wp, lp);
 
     case WM_DESTROY:
-        if (self) { self->StopSourceWatch(); SetWindowLongPtr(hwnd, GWLP_USERDATA, 0); }
+        if (self) {
+            // Un HWND détruit par Explorer ne doit pas laisser un geste actif
+            // qui bloquerait indéfiniment le prochain rebuild.
+            if (self->m_dragIcon >= 0) s_pendingDragUndo.clear();
+            self->m_dragIcon = -1;
+            self->m_dragHoverCell = -1;
+            self->m_dragGroup.clear();
+            self->m_dragExcludes.clear();
+            self->m_dragMoved = false;
+            self->m_moving = false;
+            self->m_resizeMask = 0;
+            self->m_marquee = false;
+            self->m_marqueeMoved = false;
+            self->m_marqueeBase.clear();
+            self->m_refreshPending = false;
+            self->StopSourceWatch();
+            SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
+        }
         return 0;
     }
     return DefWindowProc(hwnd, msg, wp, lp);

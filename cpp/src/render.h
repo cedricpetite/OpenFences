@@ -84,6 +84,8 @@ struct FenceViewState {
     int renameIcon = -1;
     const std::wstring* iconRenameText = nullptr;
     int renameCaret = -1;
+    // Titre de zone : tout le texte est sélectionné pendant le renommage.
+    bool titleSelectAll = false;
 };
 
 class RenderContext {
@@ -184,6 +186,9 @@ private:
     // DrawFence — redraws run at drag frequency).
     CComPtr<ID2D1SolidColorBrush> m_topHiBrush;
     CComPtr<ID2D1SolidColorBrush> m_textBrush, m_iconTextBrush, m_accentBrush;
+    CComPtr<ID2D1SolidColorBrush> m_titleSelBrush, m_titleSelTextBrush;
+    std::wstring m_titleSelText;
+    float m_titleSelWidth = 0.0f;
     // Rubber-band marquee (accent color, light fill / stronger edge). Cached
     // because a live band repaints on every mouse move — no per-frame brushes.
     CComPtr<ID2D1SolidColorBrush> m_marqueeFillBrush, m_marqueeEdgeBrush;

@@ -12,6 +12,7 @@
 #define WM_FENCE_RESHOW  (WM_APP + 101)   // posted to undo an external hide (Win+D)
 #define WM_FENCE_REFRESH (WM_APP + 102)   // source folder changed → re-enumerate
 #define WM_FENCE_NEW     (WM_APP + 103)   // create a fence (wParam = near HWND)
+#define WM_FENCE_RAISE   (WM_APP + 104)   // click in a fence: raise every fence
 
 struct FenceData {
     std::wstring id, title;
@@ -86,6 +87,11 @@ public:
     FenceData GetData() const;
     RenderContext& GetRender() { return *m_render; }
     const std::vector<IconEntry>& Icons() const { return m_icons; }
+    // Vrai pendant un drag, un déplacement, un redimensionnement ou un rectangle
+    // de sélection : les mutations indexées doivent alors être différées.
+    bool HasActiveGesture() const {
+        return m_dragIcon >= 0 || m_moving || m_resizeMask || m_marquee;
+    }
 
     void EnterRename();
     void ExitRename(bool commit);
@@ -157,6 +163,11 @@ public:
     /// HWNDs, which Windows can recycle after a zone is deleted or rebuilt
     /// across an explorer restart; stale entries would target the wrong zone.
     static void ClearTransientState();
+    // Vrai pendant une boucle imbriquée (OLE, menu, confirmation) qui conserve
+    // des pointeurs de zones sur sa pile d'appels.
+    static bool IsNestedOperationActive();
+    static void BeginNestedOperation();
+    static void EndNestedOperation();
 
 private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -219,10 +230,6 @@ private:
     std::vector<int> m_dragExcludes;             // group indexes, for occupancy
     bool  m_dragMoved = false;    // cursor passed the system drag threshold
     int   m_dragGrabX = 0, m_dragGrabY = 0;   // LBUTTONDOWN point (client)
-    // A press on the already-selected single icon arms rename-on-release
-    // (Explorer's second-click behavior); a drag past the threshold cancels it.
-    bool m_renamePress = false;
-    std::wstring m_renamePressPath;
 
     // Internal icon clipboard (Ctrl+C / Ctrl+X / Ctrl+V), shared app-wide.
     // A cut only removes the source entries after a successful paste.
@@ -250,6 +257,8 @@ private:
     void SelectOnly(int idx);     // selection = { icon }; idx < 0 clears
     int  SelectedIndex() const;   // first selected icon's index, or -1
     void BringSelectedToFront();  // draw order: selected icons on top
+    void PruneSelectionToIcons(bool visibleOnly = false);
+    void SelectVisibleRange(int anchorIdx, int targetIdx);
 
     // Keyboard navigation: arrows move the selection over the grid (or the
     // list order), Home/End jump to the ends, Page keys page the list,
@@ -289,6 +298,7 @@ private:
     // selected icon (which stays selected when the title is clicked).
     bool m_titleFocus = false;
     std::wstring m_renameBuf;
+    bool m_titleRenameSelectAll = false;
     int  m_renameIcon = -1;           // icon being renamed (-1 = none)
     std::wstring m_iconRenameBuf;     // base name (extension kept separately)
     std::wstring m_iconRenameExt;
@@ -312,6 +322,7 @@ private:
 
     // ── Folder mapping (source folder + change notification) ──
     std::wstring m_sourceFolder;
+    bool m_refreshPending = false;
     HANDLE m_changeHandle = INVALID_HANDLE_VALUE;
     HANDLE m_changeThread = nullptr;
     HANDLE m_stopEvent = nullptr;

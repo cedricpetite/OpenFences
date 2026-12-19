@@ -14,6 +14,35 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
   `config.json` est illisible, il est conservé sous `config.json.bad` et
   l'application propose de restaurer `config.json.bak` (bouton « Non » par
   défaut : repartir d'une configuration par défaut, sauvegarde intacte).
+- **Sélection du titre en renommage** : un double-clic sur la barre de titre
+  sélectionne tout le texte sans réinitialiser le brouillon en cours. `Ctrl+A`
+  est également pris en charge : la frappe remplace la sélection et Retour
+  arrière l'efface. La surbrillance suit la largeur et l'alignement réels du titre.
+- **Premier plan au clic dans une zone** : un clic gauche détache toutes les
+  zones du bureau comme le fait le tray, place la zone cliquée au-dessus des
+  autres fenêtres et lui donne le focus. Le clic du tray les ramène sur le bureau.
+
+### Modifié
+
+- **Renommage d'une entrée** : un simple clic sur une entrée déjà sélectionnée
+  ne déclenche plus le renommage, même après une pause ; il faut passer par
+  `F2` ou le menu contextuel. Un double-clic ouvre l'application sans laisser
+  la boîte de renommage ouverte.
+
+### Corrigé
+
+- **Suppression et glisser-déposer sécurisés** : seuls les éléments visibles et
+  actuellement présents dans la zone peuvent être supprimés, et uniquement dans
+  le dossier associé pour une zone mappée. Un avertissement apparaît si Windows
+  ne peut pas passer par la corbeille. Les zones normales répondent `COPY` pour
+  ne pas faire supprimer les originaux par l'Explorateur ; les drops partiels ne
+  retirent que les chemins acceptés et l'historique est invalidé après toute
+  opération fichier réelle.
+- **Sélection et gestes** : les plages Maj excluent les résultats masqués, les
+  chemins sont comparés sans tenir compte de la casse et les commandes
+  éditoriales sont bloquées pendant un drag. Les changements de dossier survenus
+  pendant un geste sont appliqués à sa fin, et un rebuild Explorer est différé
+  pendant les menus, confirmations et opérations OLE.
 
 ## [0.11.0] — 2026-12-18
 

@@ -22,6 +22,7 @@
 // / Config::LoadApp).
 std::vector<std::unique_ptr<FenceWindow>> g_fences;
 static HWND g_owner = nullptr;
+static HWND g_pendingFenceDelete = nullptr;
 static UINT g_taskbarCreated = 0;   // broadcast when explorer (re)starts
 // Bring-to-front mode: fences are temporarily lifted out of the desktop tree
 // as popups so they are visible above other applications. Transient by
@@ -31,6 +32,21 @@ static bool g_floating = false;
 // lifted fences stay in the topmost band instead of yielding to the next
 // activated window.
 static bool g_pinOnTop = false;
+
+// Une reconstruction ou un reparentage pendant ces opérations détruirait des
+// objets encore utilisés par leur propre pile d'appels. Le minuteur 4 réessaiera.
+static bool NestedUiActive() {
+    if (SettingsPanel::IsActive() || FluentMenu::IsRunning() ||
+        FenceWindow::IsNestedOperationActive()) return true;
+    for (const auto& f : g_fences)
+        if (f->Hwnd() && IsWindow(f->Hwnd()) && f->HasActiveGesture()) return true;
+    return false;
+}
+
+struct MainNestedOperationGuard {
+    MainNestedOperationGuard() { FenceWindow::BeginNestedOperation(); }
+    ~MainNestedOperationGuard() { FenceWindow::EndNestedOperation(); }
+};
 
 // Physical-pixels-per-DIP factor for the primary display. GetDC can fail in
 // a stressed session; fall back to 96 DPI rather than letting every metric
@@ -287,7 +303,7 @@ static void RebuildFences();
 static void BringFencesToFront() {
     // A nested UI still holds fence objects on its call stack; reparenting
     // under it could invalidate what it is drawing or iterating.
-    if (FluentMenu::IsRunning() || SettingsPanel::IsActive()) return;
+    if (NestedUiActive()) return;
     g_floating = true;
     // Detaching shows a hidden fence anyway (SWP_SHOWWINDOW), so keep the
     // app-wide state coherent rather than silently reviving it later.
@@ -297,7 +313,7 @@ static void BringFencesToFront() {
 }
 
 static void SendFencesBack() {
-    if (FluentMenu::IsRunning() || SettingsPanel::IsActive()) return;
+    if (NestedUiActive()) return;
     if (!g_floating) return;
     g_floating = false;
     // Recreate the fences as fresh desktop children instead of reparenting
@@ -566,7 +582,7 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // A nested UI (settings panel or Fluent menu) still has a fence
         // object on its call stack; freeing the fences now would leave that
         // frame pointing at destroyed memory. Retry once the UI closes.
-        if (SettingsPanel::IsActive() || FluentMenu::IsRunning()) {
+        if (NestedUiActive()) {
             SetTimer(hwnd, 4, 400, nullptr);
             return 0;
         }
@@ -616,6 +632,15 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SyncTheme(false);
         return 0;
     case WM_TIMER:
+        if (wp == 5) {   // suppression de zone différée derrière une UI imbriquée
+            if (!g_pendingFenceDelete) { KillTimer(hwnd, 5); return 0; }
+            if (NestedUiActive()) return 0;
+            HWND target = g_pendingFenceDelete;
+            g_pendingFenceDelete = nullptr;
+            KillTimer(hwnd, 5);
+            PostMessage(hwnd, WM_FENCE_DELETE, (WPARAM)target, 0);
+            return 0;
+        }
         if (wp == 2) {   // desktop icon-size watcher
             // Keep fences alive across explorer's own icon hide/show.
             WatchDesktopIconVisibility();
@@ -644,12 +669,22 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == 4) {   // explorer-restart rebuild deferred behind a modal UI
             if (g_floating) { KillTimer(hwnd, 4); return 0; }   // nothing to rebuild
-            if (SettingsPanel::IsActive() || FluentMenu::IsRunning()) return 0;
+            if (NestedUiActive()) return 0;
             KillTimer(hwnd, 4);
             RebuildFences();
             return 0;
         }
         return 0;
+    case WM_FENCE_RAISE: {
+        if (NestedUiActive()) return 0;
+        BringFencesToFront();
+        HWND target = (HWND)wp;
+        if (target && IsWindow(target)) {
+            BringWindowToTop(target);
+            SetForegroundWindow(target);
+        }
+        return 0;
+    }
     case WM_FENCE_NEW: {
         // Asked from a fence's context menu: cascade from that fence so the
         // new zone is clearly related to it, clamped to its monitor.
@@ -675,20 +710,27 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_FENCE_DELETE: {
         HWND target = (HWND)wp;
+        if (NestedUiActive()) {
+            g_pendingFenceDelete = target;
+            SetTimer(hwnd, 5, 200, nullptr);
+            return 0;
+        }
+        g_pendingFenceDelete = nullptr;
         auto it = std::find_if(g_fences.begin(), g_fences.end(),
             [target](auto& f) { return f->Hwnd() == target; });
-        if (it != g_fences.end()) {
-            // Deleting a fence cannot be undone: confirm first, naming the
-            // fence so a mis-click on the wrong zone is obvious.
-            std::wstring text = L"Supprimer la zone \"" + (*it)->GetData().title +
-                                L"\" ?\n\nCette action est irréversible.";
-            if (MessageBoxW(g_owner, text.c_str(), L"openFences",
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
-                // Undo snapshots and a pending cut both key off the HWND;
-                // Windows may hand that value to the next fence, so drop
-                // them before the window goes away.
+        if (it == g_fences.end()) return 0;
+        std::wstring text = L"Supprimer la zone \"" + (*it)->GetData().title +
+                            L"\" ?\n\nCette action est irréversible.";
+        MainNestedOperationGuard nestedGuard;
+        if (MessageBoxW(g_owner, text.c_str(), L"openFences",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+            // Le dialogue a pu laisser passer d'autres messages : retrouver la
+            // cible au lieu de conserver un itérateur potentiellement invalide.
+            auto current = std::find_if(g_fences.begin(), g_fences.end(),
+                [target](auto& f) { return f->Hwnd() == target; });
+            if (current != g_fences.end()) {
                 FenceWindow::ClearTransientState();
-                g_fences.erase(it);
+                g_fences.erase(current);
                 Config::MarkDirty();
             }
         }
