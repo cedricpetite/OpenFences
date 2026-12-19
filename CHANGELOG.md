@@ -4,7 +4,7 @@ Toutes les modifications notables de l'application sont consignées dans ce
 fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
 le numéro de version affiché est celui de `cpp/src/version.h`.
 
-## [Non publié]
+## [0.12.0] — 2026-12-19
 
 ### Ajouté
 
