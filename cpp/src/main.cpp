@@ -628,7 +628,10 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (auto& f : g_fences) f->ScheduleBackdropRefresh();
         // Windows switched between light and dark: only matters when the
         // global theme follows Windows (SyncTheme is a no-op otherwise).
-        if (lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0)
+        // WM_DISPLAYCHANGE empaquette largeur/hauteur dans lParam : ce n'est
+        // pas une chaîne. Seul WM_SETTINGCHANGE fournit ce pointeur de texte.
+        if (msg == WM_SETTINGCHANGE && lp &&
+            wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0)
             SyncTheme(false);
         return 0;
     case WM_TIMER:

@@ -4,6 +4,16 @@ Toutes les modifications notables de l'application sont consignées dans ce
 fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
 le numéro de version affiché est celui de `cpp/src/version.h`.
 
+## [Non publié]
+
+### Corrigé
+
+- **Activation d’un second ou troisième écran** : `WM_DISPLAYCHANGE` n’est plus
+  confondu avec `WM_SETTINGCHANGE`. Sa valeur `lParam`, qui contient la largeur
+  et la hauteur de l’écran, n’est plus lue comme un pointeur de chaîne, ce qui
+  pouvait provoquer un plantage ou une fermeture lors d’un changement d’écran
+  ou de résolution.
+
 ## [0.12.0] — 2026-12-19
 
 ### Ajouté
