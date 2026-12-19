@@ -13,6 +13,11 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
   et la hauteur de l’écran, n’est plus lue comme un pointeur de chaîne, ce qui
   pouvait provoquer un plantage ou une fermeture lors d’un changement d’écran
   ou de résolution.
+- **Sous-menus au bord des écrans** : le pointeur peut désormais traverser les
+  ombres entre un menu et son sous-menu sans fermer ce dernier. Le routage
+  privilégie le flyout, les clics dans les ombres restent dans le menu et une
+  temporisation de 400 ms laisse le temps de rejoindre la cible. Un clic
+  réellement extérieur continue de tout fermer.
 
 ## [0.12.0] — 2026-12-19
 

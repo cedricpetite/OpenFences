@@ -159,6 +159,7 @@ struct MenuSession {
     void CloseAll() { closed = true; }
     void Select(UINT id) { result = (int)id; closed = true; }
     MenuPopup* PopupAt(HWND h) const;
+    bool OwnsScreenPoint(POINT pt) const;
     void CloseDeeperThan(int depth);
     int RunLoop();
 };
@@ -181,6 +182,7 @@ struct MenuPopup {
     std::vector<float> rowY;             // top y of each item (content space)
     std::vector<float> rowH;             // height of each item
     UINT_PTR openTimer = 0;              // delayed flyout-open
+    UINT_PTR closeTimer = 0;             // delayed flyout-close while crossing shadows
     int pendingSub = -1;
     bool anySub = false;                 // some row carries a chevron
     bool pressed = false;                // left button held (drag-select)
@@ -207,6 +209,8 @@ struct MenuPopup {
     void TryOpenSub(int idx, bool immediate);
     void OpenSub(int idx);
     void CancelPendingSub();
+    void ScheduleClose();
+    void CancelPendingClose();
     MenuPopup* RoutePoint(int& mx, int& my);
     void OnMouse(int mx, int my);
     void OnLeave();
@@ -320,7 +324,9 @@ bool MenuSession::Build(HMENU menu) {
 namespace {
 
 constexpr UINT_PTR kSubTimerId      = 1;
+constexpr UINT_PTR kSubCloseTimerId = 2;
 constexpr UINT     kSubOpenDelayMs  = 220;   // hover delay before a flyout opens
+constexpr UINT     kSubCloseDelayMs = 400;   // laisse le pointeur rejoindre le flyout
 constexpr UINT     WM_MENUDISMISS   = WM_USER + 1;
 
 // One WH_MOUSE_LL hook shared by every menu session; installed while any menu
@@ -759,15 +765,22 @@ void MenuPopup::DrawMenu() {
 
 // ── Interaction ──
 
-// Maps a point (given in this popup's surface coordinates) to the popup
-// that should handle it. Points inside the surface are handled here.
-// Points in the shadow margin that overlap the parent's surface are
-// translated into the parent's space and handed to it: a flyout hugs the
-// parent's right edge, so its left shadow margin covers the parent's
-// chevron column — without this forwarding the parent never sees the
-// mouse there and can neither un-highlight its row nor close the flyout.
-// Margin points over neither surface stay here (a harmless no-op hover).
+// Route d'abord vers le flyout ouvert, ombre transparente comprise, puis vers
+// la surface courante et enfin vers le parent. Sans cette priorité, le parent
+// ferme sa branche avant que le pointeur n'atteigne réellement le flyout.
 MenuPopup* MenuPopup::RoutePoint(int& mx, int& my) {
+    // Le flyout est au-dessus du parent, y compris dans son ombre transparente :
+    // il doit recevoir le point avant que le parent ne ferme sa propre branche.
+    if ((int)sess->popups.size() > depth + 1) {
+        MenuPopup* child = sess->popups[depth + 1];
+        int cx = mx + (x - child->x);
+        int cy = my + (y - child->y);
+        if (cx >= -child->shadow && cy >= -child->shadow &&
+            cx < child->w + child->shadow && cy < child->h + child->shadow) {
+            mx = cx; my = cy;
+            return child;
+        }
+    }
     if (mx >= 0 && my >= 0 && mx < w && my < h) return this;
     if (parent) {
         int px = mx + (x - parent->x);
@@ -800,6 +813,8 @@ void MenuPopup::TryOpenSub(int idx, bool immediate) {
     if (idx < 0 || idx >= (int)items->size()) return;
     const CtxItem& it = (*items)[idx];
     if (!it.hasSub || it.disabled || it.children.empty()) return;
+    CancelPendingClose();
+    if (parent) parent->CancelPendingClose();
     if ((int)sess->popups.size() > depth + 1 &&
         sess->popups[depth + 1]->parentItem == idx)
         return;                                  // this row's flyout is already open
@@ -813,6 +828,7 @@ void MenuPopup::TryOpenSub(int idx, bool immediate) {
 }
 
 void MenuPopup::OpenSub(int idx) {
+    CancelPendingClose();
     CancelPendingSub();
     if (idx < 0 || idx >= (int)items->size()) return;
     if ((int)sess->popups.size() > depth + 1) sess->CloseDeeperThan(depth);
@@ -835,7 +851,18 @@ void MenuPopup::CancelPendingSub() {
     pendingSub = -1;
 }
 
+void MenuPopup::ScheduleClose() {
+    if (closeTimer || !hwnd) return;
+    closeTimer = SetTimer(hwnd, kSubCloseTimerId, kSubCloseDelayMs, nullptr);
+}
+
+void MenuPopup::CancelPendingClose() {
+    if (closeTimer && hwnd) KillTimer(hwnd, closeTimer);
+    closeTimer = 0;
+}
+
 void MenuPopup::OnMouse(int mx, int my) {
+    if (parent) parent->CancelPendingClose();
     if (!tracking) {
         TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
         TrackMouseEvent(&tme);
@@ -844,12 +871,13 @@ void MenuPopup::OnMouse(int mx, int my) {
     int idx = HitTest(mx, my);
     SetHover(idx);
 
-    // Moving off the row that owns an open flyout closes that flyout — except
-    // while the button is held: drag-select stays on this level.
+    // Quitter la ligne ne ferme plus immédiatement le flyout : l'ombre
+    // transparente peut encore appartenir visuellement au parent.
     if (!pressed && (int)sess->popups.size() > depth + 1 &&
-        sess->popups[depth + 1]->parentItem != idx) {
-        sess->CloseDeeperThan(depth);
-    }
+        sess->popups[depth + 1]->parentItem != idx)
+        ScheduleClose();
+    else
+        CancelPendingClose();
 
     if (pressed) return;                         // no delayed opens mid-drag
     if (idx >= 0 && (*items)[idx].hasSub && !(*items)[idx].disabled) {
@@ -862,6 +890,8 @@ void MenuPopup::OnMouse(int mx, int my) {
 void MenuPopup::OnLeave() {
     tracking = false;
     CancelPendingSub();
+    if (!pressed && (int)sess->popups.size() > depth + 1) ScheduleClose();
+    else CancelPendingClose();
     // Keep the parent row of an open flyout highlighted; otherwise un-hover.
     int keep = -1;
     if ((int)sess->popups.size() > depth + 1 && sess->popups[depth + 1]->parent == this)
@@ -870,6 +900,8 @@ void MenuPopup::OnLeave() {
 }
 
 void MenuPopup::OnClick(int mx, int my) {
+    if (parent) parent->CancelPendingClose();
+    CancelPendingClose();
     int idx = HitTest(mx, my);
     if (idx < 0) return;
     const CtxItem& it = (*items)[idx];
@@ -956,6 +988,13 @@ void MenuPopup::EnsureVisible(int idx) {
 
 LRESULT CALLBACK MenuPopup::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* self = (MenuPopup*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    auto unownedMargin = [&](MenuPopup* target, int mx, int my) {
+        if (target != self || (mx >= 0 && my >= 0 && mx < self->w && my < self->h))
+            return false;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ClientToScreen(hwnd, &pt);
+        return !self->sess->OwnsScreenPoint(pt);
+    };
     switch (msg) {
     case WM_MENUDISMISS:
         if (self && self->sess) self->sess->CloseAll();
@@ -988,7 +1027,7 @@ LRESULT CALLBACK MenuPopup::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // visually a press OUTSIDE the menu → dismiss, like the
             // classic menus. (The session loop only sees presses that
             // miss every popup window; this one hit ours.)
-            if (t == self && (mx < 0 || my < 0 || mx >= self->w || my >= self->h)) {
+            if (unownedMargin(t, mx, my)) {
                 self->sess->CloseAll();
                 return 0;
             }
@@ -1007,7 +1046,7 @@ LRESULT CALLBACK MenuPopup::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (GetCapture() == hwnd) ReleaseCapture();
             // A press that started on a row and was released out in the
             // margin = released outside the menu → cancel (no selection).
-            if (t == self && (mx < 0 || my < 0 || mx >= self->w || my >= self->h)) {
+            if (unownedMargin(t, mx, my)) {
                 self->sess->CloseAll();
                 return 0;
             }
@@ -1024,7 +1063,7 @@ LRESULT CALLBACK MenuPopup::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int mx = GET_X_LPARAM(lp) - self->shadow;
             int my = GET_Y_LPARAM(lp) - self->shadow;
             MenuPopup* t = self->RoutePoint(mx, my);
-            if (t == self && (mx < 0 || my < 0 || mx >= self->w || my >= self->h)) {
+            if (unownedMargin(t, mx, my)) {
                 self->sess->CloseAll();
                 return 0;
             }
@@ -1039,12 +1078,32 @@ LRESULT CALLBACK MenuPopup::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (self) self->OnKey((UINT)wp);   // may destroy `self` (Esc on flyout)
         return 0;
     case WM_TIMER:
+        if (self && wp == self->closeTimer) {
+            KillTimer(hwnd, wp);
+            self->closeTimer = 0;
+            if ((int)self->sess->popups.size() > self->depth + 1) {
+                MenuPopup* child = self->sess->popups[self->depth + 1];
+                POINT pt{};
+                RECT rc{};
+                GetCursorPos(&pt);
+                const bool inside = child->hwnd && GetWindowRect(child->hwnd, &rc) &&
+                                    PtInRect(&rc, pt);
+                if (!inside) self->sess->CloseDeeperThan(self->depth);
+            }
+            return 0;
+        }
         if (self && wp == self->openTimer && self->pendingSub >= 0)
             self->OpenSub(self->pendingSub);
         return 0;
     case WM_DESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        if (self) { self->hwnd = nullptr; self->openTimer = 0; }
+        if (self) {
+            if (self->openTimer) KillTimer(hwnd, self->openTimer);
+            if (self->closeTimer) KillTimer(hwnd, self->closeTimer);
+            self->hwnd = nullptr;
+            self->openTimer = 0;
+            self->closeTimer = 0;
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1057,6 +1116,15 @@ MenuPopup* MenuSession::PopupAt(HWND h) const {
     for (auto* p : popups)
         if (p && p->hwnd == h) return p;
     return nullptr;
+}
+
+bool MenuSession::OwnsScreenPoint(POINT pt) const {
+    for (const auto* p : popups) {
+        if (!p || !p->hwnd || !IsWindow(p->hwnd)) continue;
+        RECT rc{};
+        if (GetWindowRect(p->hwnd, &rc) && PtInRect(&rc, pt)) return true;
+    }
+    return false;
 }
 
 void MenuSession::CloseDeeperThan(int depth) {
