@@ -215,6 +215,7 @@ openFences/
 ├── docs/
 │   └── apercu.png              # capture d'écran du README
 ├── CHANGELOG.md                # historique des versions
+├── LICENSE                     # licence MIT
 └── README.md
 ```
 
