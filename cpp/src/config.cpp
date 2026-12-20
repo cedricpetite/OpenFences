@@ -90,13 +90,18 @@ bool ReadWholeFile(const std::wstring& path, std::string& out) {
     return true;
 }
 
-// A config or backup is only trusted when it parses as the JSON object shape
-// LoadApp expects; allow_exceptions=false degrades corruption to "false".
+// A config or backup is only trusted when it parses with the root shape
+// LoadApp expects. In particular, an object with a non-array "fences" member
+// is corrupt, not a legitimate empty layout.
+bool HasValidConfigShape(const json& j) {
+    return j.is_object() && j.contains("fences") && j["fences"].is_array();
+}
+
 bool IsValidConfigFile(const std::wstring& path) {
     std::string txt;
     if (!ReadWholeFile(path, txt)) return false;
     json j = json::parse(txt.begin(), txt.end(), nullptr, false);
-    return !j.is_discarded() && j.is_object();
+    return !j.is_discarded() && HasValidConfigShape(j);
 }
 
 // Atomic copy (write a sibling .tmp, then rename) so a crash mid-copy can
@@ -166,7 +171,12 @@ json SaveFence(FenceWindow& f) {
 }
 
 void LoadFence(const json& jf) {
-    if (!jf.is_object()) return;
+    if (!jf.is_object()) {
+        // Preserve malformed entries verbatim instead of silently dropping
+        // them on the next save; valid sibling fences can still be loaded.
+        g_orphans.push_back(jf);
+        return;
+    }
     FenceData fd;
     fd.id    = FromUtf8(jf.value("id", std::string()));
     fd.title = FromUtf8(jf.value("title", std::string()));
@@ -332,21 +342,20 @@ bool LoadApp() {
     // allow_exceptions=false: a corrupt file degrades to "no config", and
     // the caller falls back to the defaults instead of failing to start.
     json j = json::parse(txt.begin(), txt.end(), nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return false;
+    if (j.is_discarded() || !HasValidConfigShape(j)) return false;
 
-    if (j.contains("fences") && j["fences"].is_array())
-        for (const auto& jf : j["fences"]) {
-            size_t before = g_fences.size();
-            try { LoadFence(jf); }
-            catch (const json::exception&) {
-                // A malformed entry must survive the next save: keep its raw
-                // JSON unless LoadFence already parked it as an orphan.
-                if (g_fences.size() == before) g_orphans.push_back(jf);
-            }
+    for (const auto& jf : j["fences"]) {
+        size_t before = g_fences.size();
+        try { LoadFence(jf); }
+        catch (const json::exception&) {
+            // A malformed entry must survive the next save: keep its raw
+            // JSON unless LoadFence already parked it as an orphan.
+            if (g_fences.size() == before) g_orphans.push_back(jf);
         }
+    }
 
-    // An empty array is a legitimate state (the user deleted every fence) —
-    // only a MISSING file triggers the defaults, so honor it.
+    // An empty array is a legitimate state (the user deleted every fence):
+    // do not replace it with the starter layout.
     try { g_allHidden = j.value("hideAll", false); } catch (const json::exception&) {}
     try { g_snapGrid = j.value("snapGrid", g_snapGrid); } catch (const json::exception&) {}
     try { g_theme = j.value("theme", g_theme); } catch (const json::exception&) {}

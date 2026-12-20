@@ -181,7 +181,6 @@ private:
     CComPtr<ID2D1Bitmap> MakeBitmapFromPixels(const BYTE* bgra, int w, int h);
 
     float m_dpiX = 96.0f;
-    float m_dpiY = 96.0f;
 
     CComPtr<ID2D1Factory>      m_d2dFactory;
     CComPtr<IWICImagingFactory> m_wicFactory;
@@ -195,7 +194,7 @@ private:
     // Cached top-edge highlight strip (was a per-frame brush allocation in
     // DrawFence — redraws run at drag frequency).
     CComPtr<ID2D1SolidColorBrush> m_topHiBrush;
-    CComPtr<ID2D1SolidColorBrush> m_textBrush, m_iconTextBrush, m_accentBrush;
+    CComPtr<ID2D1SolidColorBrush> m_textBrush, m_iconTextBrush;
     CComPtr<ID2D1SolidColorBrush> m_titleSelBrush, m_titleSelTextBrush;
     CComPtr<IDWriteTextLayout> m_titleLayout;
     std::wstring m_titleLayoutText;
@@ -239,9 +238,10 @@ private:
 
     // Measured size of the selected icon's label, cached so the accent label
     // box does not re-run IDWriteTextLayout on every frame (redraws fire at
-    // drag frequency). Invalidated when the text format is rebuilt.
-    std::wstring m_selLabelPath;
+    // drag frequency). The key includes text and cell metrics as well as path.
+    std::wstring m_selLabelPath, m_selLabelName;
     float m_selLabelW = 0.0f, m_selLabelH = 0.0f;
+    float m_selLabelCellW = -1.0f, m_selLabelCellH = -1.0f;
 
     // Search box text width (cached per text value to avoid per-frame layout).
     std::wstring m_searchTextCache;

@@ -512,6 +512,11 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
 // with it. Salvage their state from the (now dead) objects and recreate
 // them; the constructor re-discovers the fresh desktop host on its own.
 static void RebuildFences() {
+    // Deferred actions from the old desktop generation must not fire against
+    // recycled HWND values after the fences have been recreated.
+    g_pendingFenceDelete = nullptr;
+    KillTimer(g_owner, 4);
+    KillTimer(g_owner, 5);
     // The fences are recreated under the fresh icon list; drop the parked
     // state (the watcher re-parks on the next tick if explorer still hides
     // the list).
@@ -739,6 +744,14 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_ENDSESSION:
+        if (wp) {
+            // Windows may terminate the process without destroying the owner
+            // window; do not leave the latest edits on the debounce timer.
+            KillTimer(hwnd, 3);
+            Config::SaveNow();
+        }
+        return 0;
     case WM_DESTROY:
         Config::SaveNow();   // safety net; the tray Exit path saves too
         NOTIFYICONDATAW nid{};

@@ -143,6 +143,7 @@ SettingsPanel::SettingsPanel(FenceWindow* fence) : m_fence(fence) {
         L"OpenFencesSettings", L"Paramètres", WS_POPUP,
         m_x, m_y, m_panelW, m_panelH,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
+    if (!m_hwnd) { m_closing = true; return; }
     SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
 
     // Draw + Present before ShowWindow so the first visible frame is clean.
@@ -903,6 +904,12 @@ LRESULT CALLBACK SettingsPanel::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     case WM_KEYDOWN:
         if (self && wp == VK_ESCAPE) self->m_closing = true;
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (self) {
+            self->m_dragSlider = 0;
+            self->m_scrollDrag = false;
+        }
         return 0;
     case WM_DESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

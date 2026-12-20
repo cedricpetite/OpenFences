@@ -2014,21 +2014,25 @@ void FenceWindow::StopSourceWatch() {
 
 void FenceWindow::MapToFolder(const std::wstring& folderPath) {
     StopSourceWatch();
+    if (folderPath.empty()) {
+        m_refreshPending = false;
+        // ClearSearch replace les icônes via ContentTop() : la source doit
+        // déjà être effacée, sinon elles gardent le décalage de la recherche.
+        m_sourceFolder.clear();
+        ClearSearch();
+        Config::MarkDirty();
+        return;
+    }
     ClearSearch();
     m_refreshPending = false;
     m_sourceFolder = folderPath;
-    if (folderPath.empty()) { Config::MarkDirty(); return; }
     EnumerateSourceFolder(false);
     StartSourceWatch();
     Config::MarkDirty();
 }
 
 void FenceWindow::UnmapFolder() {
-    StopSourceWatch();
-    ClearSearch();
-    m_refreshPending = false;
-    m_sourceFolder.clear();
-    Config::MarkDirty();
+    MapToFolder(L"");
 }
 
 void FenceWindow::RefreshFromSource() {
@@ -2335,12 +2339,6 @@ static HRESULT CreateNewMenuHandler(PCIDLIST_ABSOLUTE pidlFolder, IContextMenu**
 // The fence-only verb is placed far above the shell's command-id range.
 static const int kCmdRemoveFromFence = 0x8001;
 static const int kCmdDeleteSelection = 0x8002;
-static const int kCmdSortByName  = 0x8010;
-static const int kCmdSortByDate  = 0x8011;
-static const int kCmdSortByType  = 0x8012;
-static const int kCmdSortBySize  = 0x8013;
-static const int kCmdSortAsc     = 0x8014;
-static const int kCmdSortDesc    = 0x8015;
 
 // Shows the Explorer menu for `path` at `ptScreen` (screen coords) with a
 // "remove from fence" entry appended. Returns false only when no system menu
@@ -3031,6 +3029,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // ReleaseCapture in WM_LBUTTONUP gets here with the drag/marquee
         // state already cleared — no double settle.)
         if (self) {
+            self->m_scrollbarDrag = false;
             if (self->m_chevronDown) {   // press disarmed without a release
                 self->m_chevronDown = false;
                 self->Redraw();

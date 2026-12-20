@@ -30,10 +30,8 @@ RenderContext::RenderContext(UINT w, UINT h) : m_width(w), m_height(h) {
     // pixel and all layout math (which is done in pixels) stays exact.
     HDC sdpi = GetDC(nullptr);
     m_dpiX = sdpi ? (float)GetDeviceCaps(sdpi, LOGPIXELSX) : 96.0f;
-    m_dpiY = sdpi ? (float)GetDeviceCaps(sdpi, LOGPIXELSY) : 96.0f;
     if (sdpi) ReleaseDC(nullptr, sdpi);
     if (m_dpiX <= 0) m_dpiX = 96.0f;   // never scale the whole UI to zero
-    if (m_dpiY <= 0) m_dpiY = 96.0f;
     ScaleAppearance();
     AdoptDesktopIconSize(QueryDesktopIconSizePx());   // 0 = keep the design size
 
@@ -171,7 +169,6 @@ bool RenderContext::CreateBrushes() {
     b(m_app.sep,      &m_sepBrush);
     b(m_app.text,     &m_textBrush);
     b(m_app.iconText, &m_iconTextBrush);
-    b(m_app.accent,   &m_accentBrush);
     m_d2dTarget->CreateSolidColorBrush(D2D1::ColorF(0.2f, 0.45f, 0.9f, 0.9f),
         &m_titleSelBrush);
     m_d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
@@ -356,7 +353,7 @@ void RenderContext::RebuildStyles() {
     // WIC bitmap, DIB, icon cache or backdrop — that keeps this cheap enough
     // to run on every slider tick for live preview.
     m_bgBrush.Release(); m_titleBrush.Release(); m_sepBrush.Release();
-    m_textBrush.Release(); m_iconTextBrush.Release(); m_accentBrush.Release();
+    m_textBrush.Release(); m_iconTextBrush.Release();
     m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
     m_titleLayout.Release();
     m_titleLayoutText.clear();
@@ -370,6 +367,10 @@ void RenderContext::RebuildStyles() {
     BuildTitleBarPaths();
     // Label metrics depend on the icon text format — stale after a rebuild.
     m_selLabelPath.clear();
+    m_selLabelName.clear();
+    // Search width is measured with the list format, which also changed.
+    m_searchTextCache.clear();
+    m_searchTextW = 0.0f;
 }
 
 bool RenderContext::CreateDibDC() {
@@ -394,13 +395,21 @@ bool RenderContext::CreateDibDC() {
         return false;
     }
     m_oldBmp = SelectObject(m_memDC, m_dib);
-    return m_oldBmp != nullptr;
+    if (!m_oldBmp || m_oldBmp == HGDI_ERROR) {
+        DeleteDC(m_memDC);
+        DeleteObject(m_dib);
+        m_memDC = nullptr;
+        m_dib = nullptr;
+        m_oldBmp = nullptr;
+        return false;
+    }
+    return true;
 }
 
 // ── Icon loading ──
 
 CComPtr<ID2D1Bitmap> RenderContext::MakeBitmapFromPixels(const BYTE* bgra, int w, int h) {
-    if (w <= 0 || h <= 0) return nullptr;
+    if (!m_wicFactory || w <= 0 || h <= 0) return nullptr;
     CComPtr<IWICBitmap> wicBmp;
     HRESULT hr = m_wicFactory->CreateBitmapFromMemory(
         (UINT)w, (UINT)h, GUID_WICPixelFormat32bppPBGRA,
@@ -627,7 +636,7 @@ static void ApplyNoise(BYTE* px, int w, int h) {
 }
 
 void RenderContext::SetBackdrop(const BYTE* bgrx, int w, int h) {
-    if (!bgrx || w <= 0 || h <= 0) return;
+    if (!m_wicFactory || !m_d2dTarget || !bgrx || w <= 0 || h <= 0) return;
 
     std::vector<BYTE> px((size_t)w * h * 4);
     memcpy(px.data(), bgrx, px.size());
@@ -669,7 +678,6 @@ void RenderContext::SetBackdrop(const BYTE* bgrx, int w, int h) {
     if (FAILED(hr) || !wb) return;
     wb->SetResolution(96.0f, 96.0f);
 
-    if (!m_d2dTarget) return;
     CComPtr<ID2D1Bitmap> bmp;
     if (FAILED(m_d2dTarget->CreateBitmapFromWicBitmap(wb.p, nullptr, &bmp)) || !bmp)
         return;
@@ -711,7 +719,8 @@ D2D1_RECT_F RenderContext::TitleTextRect() const {
     const float w = (float)m_width;
     const float th = m_app.titleH;
     const float pad = 14.0f;
-    const float right = (m_app.titleAlign == 0) ? (w - th) : (w - th - pad);
+    const float right = (std::max)(pad,
+        (m_app.titleAlign == 0) ? (w - th) : (w - th - pad));
     return D2D1_RECT_F{ pad, 0.0f, right, th };
 }
 
@@ -991,12 +1000,14 @@ bool RenderContext::DrawFence(const std::wstring& title,
             if (phb) ctx.DrawText(kSearchHint, (UINT32)wcslen(kSearchHint),
                 m_listFormat.p, stxt, phb.p, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             m_searchTextW = 0.0f;   // caret at start of field
+            m_searchTextCache.clear();
         } else {
             ctx.DrawText(view->searchText->c_str(), (UINT32)view->searchText->size(),
                 m_listFormat.p, stxt, m_iconTextBrush.p,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
             if (*view->searchText != m_searchTextCache) {
                 m_searchTextCache = *view->searchText;
+                m_searchTextW = 0.0f;
                 CComPtr<IDWriteTextLayout> layout;
                 if (SUCCEEDED(m_dwFactory->CreateTextLayout(
                         view->searchText->c_str(), (UINT32)view->searchText->size(),
@@ -1011,6 +1022,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
         // Caret (blinks regardless of whether text is present)
         if (view->caretOn) {
             float cx = tx + m_searchTextW + 1.0f;
+            cx = (std::max)(tx, (std::min)(cx, stxt.right - 1.5f));
             CComPtr<ID2D1SolidColorBrush> cb;
             ctx.CreateSolidColorBrush(D2D1::ColorF(ink, ink, ink, 0.7f), &cb);
             if (cb) ctx.FillRectangle(
@@ -1047,6 +1059,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
 
         for (int vi = 0; vi < totalVisible; vi++) {
             int i = view && view->filter ? (*view->filter)[vi] : vi;
+            if (i < 0 || i >= (int)icons.size()) continue;
             float cx = icons[i].x, cy = icons[i].y;
             const bool hovered  = i == hoverIcon;
             const bool selected = selectedPaths &&
@@ -1133,7 +1146,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
                     if (view->renameCaret >= 0) {
                         std::wstring prefix = view->iconRenameText->substr(
-                            0, (size_t)view->renameCaret);
+                            0, (std::min)((size_t)view->renameCaret, view->iconRenameText->size()));
                         CComPtr<IDWriteTextLayout> pl;
                         float pw = 0.0f;
                         if (SUCCEEDED(m_dwFactory->CreateTextLayout(
@@ -1235,7 +1248,7 @@ bool RenderContext::DrawFence(const std::wstring& title,
                         // The label format centers the text in the full cell
                         // width; the caret lands right after the typed prefix.
                         std::wstring prefix = view->iconRenameText->substr(
-                            0, (size_t)view->renameCaret);
+                            0, (std::min)((size_t)view->renameCaret, view->iconRenameText->size()));
                         CComPtr<IDWriteTextLayout> pl;
                         float pw = 0.0f;
                         if (SUCCEEDED(m_dwFactory->CreateTextLayout(
@@ -1264,7 +1277,16 @@ bool RenderContext::DrawFence(const std::wstring& title,
                         m_iconFormat.p, textRect, faded ? faded.p : m_iconTextBrush.p,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
                 } else if (selected && selCount == 1) {
-                    if (icons[i].path != m_selLabelPath) {
+                    auto labelCacheMatches = [&]() {
+                        return icons[i].path == m_selLabelPath &&
+                               icons[i].name == m_selLabelName &&
+                               cellW == m_selLabelCellW && cellH == m_selLabelCellH;
+                    };
+                    if (!labelCacheMatches()) {
+                        // Do not reuse the previous label's box if measurement
+                        // fails: path alone does not identify the rendered text.
+                        m_selLabelPath.clear();
+                        m_selLabelName.clear();
                         CComPtr<IDWriteTextLayout> layout;
                         if (SUCCEEDED(m_dwFactory->CreateTextLayout(
                                 icons[i].name.c_str(), (UINT32)icons[i].name.size(),
@@ -1274,9 +1296,12 @@ bool RenderContext::DrawFence(const std::wstring& title,
                             m_selLabelW = tm.width;
                             m_selLabelH = tm.height;
                             m_selLabelPath = icons[i].path;
+                            m_selLabelName = icons[i].name;
+                            m_selLabelCellW = cellW;
+                            m_selLabelCellH = cellH;
                         }
                     }
-                    if (!m_selLabelPath.empty()) {
+                    if (labelCacheMatches()) {
                         float bx = cx + (cellW - m_selLabelW) * 0.5f;
                         D2D1_ROUNDED_RECT box{
                             {bx - 3.0f, textRect.top - 1.0f,
@@ -1374,14 +1399,14 @@ bool RenderContext::DrawFence(const std::wstring& title,
 }
 
 bool RenderContext::Resize(UINT w, UINT h) {
-    if (!m_wicFactory || !m_d2dFactory) return false;
+    if (!m_wicFactory || !m_d2dFactory || w == 0 || h == 0) return false;
     m_iconCache.clear();
     // Backdrop belongs to the old render target / old size; FenceWindow
     // re-captures it right after the resize settles.
     m_backdropBrush.Release();
     m_backdropBmp.Release();
     m_bgBrush.Release(); m_titleBrush.Release(); m_sepBrush.Release();
-    m_textBrush.Release(); m_iconTextBrush.Release(); m_accentBrush.Release();
+    m_textBrush.Release(); m_iconTextBrush.Release();
     m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
     m_titleLayout.Release();
     m_titleLayoutText.clear();
@@ -1423,12 +1448,13 @@ bool RenderContext::Resize(UINT w, UINT h) {
 
 bool RenderContext::CopyWicToDib() {
     CComPtr<IWICBitmapLock> lock;
-    if (!m_wicBitmap || !m_memDC || !m_dib) return false;
+    if (!m_wicBitmap || !m_memDC || !m_dib || !m_oldBmp) return false;
     if (FAILED(m_wicBitmap->Lock(nullptr, WICBitmapLockRead, &lock)) || !lock)
         return false;
     UINT bufSize = 0; BYTE* src = nullptr;
     if (FAILED(lock->GetDataPointer(&bufSize, &src)) || !src)
         return false;
+    if ((size_t)bufSize < (size_t)m_width * m_height * 4) return false;
 
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1437,7 +1463,12 @@ bool RenderContext::CopyWicToDib() {
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
-    return SetDIBits(m_memDC, m_dib, 0, m_height, src, &bmi, DIB_RGB_COLORS) != 0;
+    // SetDIBits requires the destination bitmap to be out of every DC.
+    // Restore the selection immediately afterwards for UpdateLayeredWindow.
+    SelectObject(m_memDC, m_oldBmp);
+    int rows = SetDIBits(m_memDC, m_dib, 0, m_height, src, &bmi, DIB_RGB_COLORS);
+    SelectObject(m_memDC, m_dib);
+    return rows != 0;
 }
 
 bool RenderContext::Present(HWND hwnd, int x, int y) {
@@ -1456,7 +1487,8 @@ bool RenderContext::Present(HWND hwnd, int x, int y) {
         if (parent) ScreenToClient(parent, &ptDst);
     }
     SIZE size = { (int)m_width, (int)m_height };
-    UpdateLayeredWindow(hwnd, screenDC, &ptDst, &size, m_memDC, &ptSrc, 0, &blend, ULW_ALPHA);
+    BOOL presented = UpdateLayeredWindow(hwnd, screenDC, &ptDst, &size,
+        m_memDC, &ptSrc, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, screenDC);
-    return true;
+    return presented != FALSE;
 }

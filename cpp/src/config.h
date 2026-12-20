@@ -32,9 +32,9 @@ bool SaveNow();
 void MarkDirty();
 
 /// Restore saved state: creates the persisted fences (layout + appearance +
-/// icons) and applies hide-all. Returns false when the file is
-/// missing or unreadable — the caller then falls back to the defaults, so a
-/// corrupt file can never keep the app from starting.
+/// icons) and applies hide-all. Returns false when the file is missing,
+/// unreadable or lacks the expected root shape — the caller then falls back
+/// to recovery or defaults, so a corrupt file can never prevent startup.
 bool LoadApp();
 
 /// Autostart with Windows: presence of the "openFences" value under
@@ -66,8 +66,8 @@ bool WindowsPrefersLight();
 
 /// Safety copy of the last known-good configuration: SaveNow copies the
 /// existing file to `config.json.bak` (atomically) before replacing it,
-/// but only while that existing file still parses. A corrupt config.json
-/// therefore never overwrites the last good backup.
+/// but only while that existing file still has the expected valid shape.
+/// A corrupt config.json therefore never overwrites the last good backup.
 ///
 /// True when `config.json.bak` exists and is itself a valid configuration.
 bool BackupAvailable();

@@ -19,5 +19,7 @@ CMakeUserPresets.json
 config.json
 config.json.tmp
 config.json.bad
+config.json.bak
+config.json.bak.tmp
 
 /target

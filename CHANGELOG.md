@@ -6,6 +6,11 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
 
 ## [Non publié]
 
+### Ajouté
+
+- **Licence MIT** : le fichier `LICENSE` annoncé par le README est maintenant
+  présent à la racine du dépôt.
+
 ### Corrigé
 
 - **Activation d’un second ou troisième écran** : `WM_DISPLAYCHANGE` n’est plus
@@ -18,6 +23,27 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
   privilégie le flyout, les clics dans les ombres restent dans le menu et une
   temporisation de 400 ms laisse le temps de rejoindre la cible. Un clic
   réellement extérieur continue de tout fermer.
+- **Dissociation d’un dossier** : la barre de recherche disparaît immédiatement
+  et les icônes sont replacées depuis le nouveau bord du contenu, sans conserver
+  l’ancien décalage de 28 px.
+- **Fermeture de session Windows** : les modifications encore en attente dans le
+  temporisateur de sauvegarde sont écrites sur `WM_ENDSESSION`, même si Windows
+  termine le processus sans détruire la fenêtre propriétaire.
+- **Configuration endommagée** : une racine JSON sans tableau `fences` est enfin
+  reconnue comme corrompue, ce qui active la conservation en `.bad` et la
+  restauration proposée de `.bak` au lieu d’écraser la sauvegarde avec une
+  configuration vide. Les entrées malformées au sein d’un tableau valide sont
+  préservées telles quelles lors de la sauvegarde suivante.
+- **Redémarrage d’Explorer** : les suppressions de zone et reconstructions
+  différées sont annulées lors d’une reconstruction, pour qu’un ancien HWND
+  recyclé ne puisse pas cibler une autre zone.
+- **Recherche, libellés et rendu** : le curseur de recherche est recalculé après
+  effacement ou changement de police et reste visible pour un texte long ; le
+  fond du libellé sélectionné suit les renommages et les changements de taille.
+  Les index de filtre et carets sont bornés, la copie WIC vers DIB respecte le
+  contrat GDI et les échecs de présentation ne sont plus ignorés.
+- **Gestes souris** : une perte de capture interrompt aussi le défilement d’une
+  zone ou d’une liste de polices au lieu de le laisser actif sans bouton.
 
 ## [0.12.0] — 2026-12-19
 
