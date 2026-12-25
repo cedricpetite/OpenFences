@@ -5,6 +5,7 @@
 #include <memory>
 #include <cwchar>
 #include <algorithm>
+#include <cmath>
 
 using json = nlohmann::json;
 
@@ -68,17 +69,20 @@ std::wstring FromUtf8(const std::string& s) {
 
 // Whole small text file reader shared by the config loader and the backup
 // validation. Rejects implausible sizes instead of allocating gigabytes:
-// a real config is a few KB, and INVALID_FILE_SIZE doubles as error code.
+// a real config is a few KB. GetFileSizeEx keeps the full 64-bit size so a
+// huge file cannot wrap around the 64 MiB guard.
 bool ReadWholeFile(const std::wstring& path, std::string& out) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                            nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD size = GetFileSize(h, nullptr);
-    if (size == INVALID_FILE_SIZE || size > 64u * 1024u * 1024u) {
+    LARGE_INTEGER fileSize = {};
+    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart < 0 ||
+        fileSize.QuadPart > 64LL * 1024LL * 1024LL) {
         CloseHandle(h);
         return false;
     }
+    DWORD size = (DWORD)fileSize.QuadPart;
     out.resize(size);
     DWORD got = 0;
     BOOL ok = size == 0 || ReadFile(h, out.data(), size, &got, nullptr);
@@ -120,8 +124,13 @@ bool CopyFileAtomic(const std::wstring& src, const std::wstring& dst) {
 // value is missing or malformed (keeps the design default).
 void GetColor4(const json& j, const char* key, float out[4]) {
     if (!j.contains(key) || !j[key].is_array() || j[key].size() != 4) return;
-    for (int i = 0; i < 4; i++)
-        if (j[key][i].is_number()) out[i] = j[key][i].get<float>();
+    float values[4];
+    for (int i = 0; i < 4; i++) {
+        if (!j[key][i].is_number()) return;
+        values[i] = j[key][i].get<float>();
+        if (!std::isfinite(values[i])) return;
+    }
+    for (int i = 0; i < 4; i++) out[i] = values[i];
 }
 
 json SaveFence(FenceWindow& f) {
@@ -186,8 +195,12 @@ void LoadFence(const json& jf) {
     fd.h     = jf.value("h", 0);
     fd.autoSort = jf.value("autoSort", false);
     fd.autoHeight = jf.value("autoHeight", false);
-    if (fd.w < 40 || fd.h < 20) {         // degenerate entry — keep the raw
-        g_orphans.push_back(jf);          // JSON so a save cannot erase it
+    // Accepte un écran 8K, mais refuse les allocations WIC/DIB extravagantes
+    // d'un fichier édité à la main. L'entrée brute est conservée comme orpheline.
+    const long long pixels = (long long)fd.w * fd.h;
+    if (fd.w < 40 || fd.h < 20 || fd.w > 7680 || fd.h > 7680 ||
+        pixels > 33554432LL) {
+        g_orphans.push_back(jf);
         return;
     }
 
@@ -214,6 +227,10 @@ void LoadFence(const json& jf) {
     app.fontSize   = std::clamp(jf.value("fontSize", app.fontSize), 1.0f, 512.0f);
     if (jf.contains("fontName") && jf["fontName"].is_string()) {
         std::wstring fn = FromUtf8(jf["fontName"].get<std::string>());
+        if (fn.size() >= _countof(app.fontName)) {
+            g_orphans.push_back(jf);
+            return;
+        }
         if (!fn.empty())
             wcscpy_s(app.fontName, _countof(app.fontName), fn.c_str());
     }

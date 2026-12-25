@@ -1417,6 +1417,16 @@ bool RenderContext::Resize(UINT w, UINT h) {
     m_d2dTarget.Release();
     m_wicBitmap.Release();
 
+    // Détruire l'ancien DIB avant toute allocation : un échec ci-dessous doit
+    // laisser Present sans surface, jamais avec des dimensions et un DIB de tailles différentes.
+    if (m_memDC) {
+        if (m_oldBmp) SelectObject(m_memDC, m_oldBmp);
+        DeleteDC(m_memDC);
+        m_memDC = nullptr;
+    }
+    if (m_dib) { DeleteObject(m_dib); m_dib = nullptr; }
+    m_oldBmp = nullptr;
+
     m_width = w; m_height = h;
     if (FAILED(m_wicFactory->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA,
                                           WICBitmapCacheOnLoad, &m_wicBitmap)))
@@ -1435,14 +1445,6 @@ bool RenderContext::Resize(UINT w, UINT h) {
         return false;
     }
     RebuildStyles();   // brushes + text formats against the fresh target
-
-    if (m_memDC) {
-        if (m_oldBmp) SelectObject(m_memDC, m_oldBmp);
-        DeleteDC(m_memDC);
-        m_memDC = nullptr;
-    }
-    if (m_dib) { DeleteObject(m_dib); m_dib = nullptr; }
-    m_oldBmp = nullptr;
     return CreateDibDC();
 }
 

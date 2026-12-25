@@ -913,7 +913,10 @@ LRESULT CALLBACK SettingsPanel::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     case WM_DESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        if (self) self->m_hwnd = nullptr;
+        if (self) {
+            self->m_closing = true;
+            self->m_hwnd = nullptr;
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);

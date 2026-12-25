@@ -665,6 +665,9 @@ FenceWindow::~FenceWindow() {
     // When explorer restarts, the desktop tree takes our child window down
     // with it — by the time we run, the HWND is already dead.
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    // Un HWND recyclé peut appartenir à une nouvelle zone : ne jamais détruire
+    // la fenêtre d'un autre objet lors de la destruction d'un ancien état.
+    if (GetWindowLongPtr(m_hwnd, GWLP_USERDATA) != (LONG_PTR)this) return;
     if (m_cursorTimer) KillTimer(m_hwnd, 1);
     RevokeDragDrop(m_hwnd);       // no-op if RegisterDragDrop failed
     DragAcceptFiles(m_hwnd, FALSE); // no-op if DragAcceptFiles was never called
@@ -1952,12 +1955,17 @@ DWORD WINAPI FenceWindow::ChangeThreadProc(LPVOID param) {
     HANDLE handles[2] = { ctx->stop, ctx->change };
     for (;;) {
         DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        if (result == WAIT_OBJECT_0 + 1) {
-            PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 0, 0);
-            if (!FindNextChangeNotification(ctx->change)) break;
-            continue;
+        if (result == WAIT_OBJECT_0) break;   // arrêt demandé par l'UI
+        if (result != WAIT_OBJECT_0 + 1) {
+            // Réveiller l'UI pour qu'elle recrée un watcher sain.
+            if (IsWindow(ctx->hwnd)) PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 1, 0);
+            break;
         }
-        break;   // stop event, or a wait failure: leave the loop
+        if (IsWindow(ctx->hwnd)) PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 0, 0);
+        if (!FindNextChangeNotification(ctx->change)) {
+            if (IsWindow(ctx->hwnd)) PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 1, 0);
+            break;
+        }
     }
     FindCloseChangeNotification(ctx->change);
     CloseHandle(ctx->stop);
@@ -1978,19 +1986,30 @@ void FenceWindow::StartSourceWatch() {
         FindCloseChangeNotification(change);
         return;
     }
+    // L'UI garde stop ; le thread reçoit un duplicata qu'il fermera seul.
+    // Un timeout ne peut donc plus laisser l'UI avec un handle déjà fermé.
+    HANDLE threadStop = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), stop, GetCurrentProcess(), &threadStop,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(stop);
+        FindCloseChangeNotification(change);
+        return;
+    }
     auto* ctx = new (std::nothrow) SourceWatchCtx;
     if (!ctx) {
+        CloseHandle(threadStop);
         CloseHandle(stop);
         FindCloseChangeNotification(change);
         return;
     }
     ctx->hwnd = m_hwnd;
-    ctx->stop = stop;
+    ctx->stop = threadStop;
     ctx->change = change;
     m_changeThread = CreateThread(nullptr, 0, ChangeThreadProc, ctx, 0, nullptr);
     if (!m_changeThread) {
         // The thread never started: reclaim what we just allocated.
         CloseHandle(ctx->stop);
+        CloseHandle(stop);
         FindCloseChangeNotification(ctx->change);
         delete ctx;
         return;
@@ -2001,12 +2020,12 @@ void FenceWindow::StartSourceWatch() {
 
 void FenceWindow::StopSourceWatch() {
     if (!m_changeThread) return;
-    SetEvent(m_stopEvent);
-    // The thread frees the handles and the context. On a pathological hang
-    // (dead network share) we abandon it: it keeps only copies of handles and
-    // an HWND, so a late wake-up can no longer touch freed memory.
+    if (m_stopEvent) SetEvent(m_stopEvent);
+    // Même après un timeout, le thread possède ses propres handles et les
+    // libère en sortant. Fermer ceux de l'UI est donc sans risque.
     WaitForSingleObject(m_changeThread, 5000);
     CloseHandle(m_changeThread);
+    if (m_stopEvent) CloseHandle(m_stopEvent);
     m_changeThread = nullptr;
     m_stopEvent = nullptr;
     m_changeHandle = INVALID_HANDLE_VALUE;
@@ -2542,13 +2561,19 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE: {
         UINT w = LOWORD(lp), h = HIWORD(lp);
         if (self && w > 0 && h > 0 && (w != self->m_render->Width() || h != self->m_render->Height())) {
-            self->m_render->Resize(w, h);
-            // Re-seat the icons on the resized grid (also resolves overlaps
-            // when the fence shrinks). Skip while collapsing: the tiny height
-            // would crush every icon's row and the layout would be lost on
-            // expand. RelayoutIcons redraws on its own.
-            if (!self->m_collapsed) self->RelayoutIcons();
-            else                    self->Redraw();
+            if (self->m_render->Resize(w, h)) {
+                KillTimer(hwnd, 6);
+                // Re-seat the icons on the resized grid (also resolves overlaps
+                // when the fence shrinks). Skip while collapsing: the tiny height
+                // would crush every icon's row and the layout would be lost on
+                // expand. RelayoutIcons redraws on its own.
+                if (!self->m_collapsed) self->RelayoutIcons();
+                else                    self->Redraw();
+            } else {
+                // Réessayer même si les dimensions ne changent plus : un échec
+                // d'allocation ne doit pas laisser la zone sans surface définitivement.
+                SetTimer(hwnd, 6, 1000, nullptr);
+            }
         }
         return 0;
     }
@@ -3702,11 +3727,31 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == 5) {
             KillTimer(hwnd, 5);
             self->RefreshFromSource();
+        } else if (wp == 6) {
+            KillTimer(hwnd, 6);
+            RECT rc = {};
+            GetClientRect(hwnd, &rc);
+            UINT w = (UINT)(rc.right - rc.left), h = (UINT)(rc.bottom - rc.top);
+            if (w > 0 && h > 0 && self->m_render->Resize(w, h)) {
+                if (!self->m_collapsed) self->RelayoutIcons();
+                else                    self->Redraw();
+                self->ScheduleBackdropRefresh();
+            } else {
+                SetTimer(hwnd, 6, 1000, nullptr);
+            }
         }
         return 0;
 
     case WM_FENCE_REFRESH:
-        if (self) SetTimer(hwnd, 5, 500, nullptr);
+        if (self) {
+            if (wp == 1) {
+                // Le message d'erreur suit la sortie du thread : attendre cette
+                // sortie avant de recréer le watcher évite toute course au redémarrage.
+                self->StopSourceWatch();
+                self->StartSourceWatch();
+            }
+            SetTimer(hwnd, 5, 500, nullptr);
+        }
         return 0;
 
     case WM_SHOWWINDOW:

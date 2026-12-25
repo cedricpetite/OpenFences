@@ -35,6 +35,11 @@ HRESULT GetRules(CComPtr<INetFwRules>& rules) {
     return policy->get_Rules(&rules);
 }
 
+bool IsWildcard(const CComBSTR& value, bool emptyAllowed) {
+    if (value.Length() == 0) return emptyAllowed;
+    return wcscmp(value, L"*") == 0;
+}
+
 bool RuleMatches(INetFwRules* rules, const RuleSpec& spec, const std::wstring& exePath) {
     CComPtr<INetFwRule> rule;
     CComBSTR name(spec.name);
@@ -61,7 +66,112 @@ bool RuleMatches(INetFwRules* rules, const RuleSpec& spec, const std::wstring& e
     if (FAILED(rule->get_Protocol(&protocol))) return false;
     if (protocol != NET_FW_IP_PROTOCOL_ANY) return false;
 
-    return true;
+    CComBSTR serviceName, icmpTypes;
+    if (FAILED(rule->get_ServiceName(&serviceName)) ||
+        FAILED(rule->get_IcmpTypesAndCodes(&icmpTypes)) ||
+        serviceName.Length() || icmpTypes.Length())
+        return false;
+    VARIANT interfaces;
+    VariantInit(&interfaces);
+    HRESULT interfacesHr = rule->get_Interfaces(&interfaces);
+    const bool anyInterface = SUCCEEDED(interfacesHr) &&
+        (interfaces.vt == VT_EMPTY || interfaces.vt == VT_NULL ||
+         (interfaces.vt == VT_BSTR &&
+          (!interfaces.bstrVal || interfaces.bstrVal[0] == L'\0')));
+    VariantClear(&interfaces);
+    if (!anyInterface) return false;
+
+    CComBSTR localAddresses, remoteAddresses, localPorts, remotePorts, interfaceTypes;
+    if (FAILED(rule->get_LocalAddresses(&localAddresses)) ||
+        FAILED(rule->get_RemoteAddresses(&remoteAddresses)) ||
+        FAILED(rule->get_LocalPorts(&localPorts)) ||
+        FAILED(rule->get_RemotePorts(&remotePorts)) ||
+        FAILED(rule->get_InterfaceTypes(&interfaceTypes)))
+        return false;
+    if (!IsWildcard(localAddresses, false) || !IsWildcard(remoteAddresses, false) ||
+        !IsWildcard(localPorts, true) || !IsWildcard(remotePorts, true) ||
+        _wcsicmp(interfaceTypes, L"All") != 0)
+        return false;
+
+    CComPtr<INetFwRule3> rule3;
+    if (FAILED(rule->QueryInterface(IID_PPV_ARGS(&rule3))) || !rule3) return false;
+    CComBSTR localUsers, remoteUsers, remoteMachines, localOwner, appPackage;
+    if (FAILED(rule3->get_LocalUserAuthorizedList(&localUsers)) ||
+        FAILED(rule3->get_RemoteUserAuthorizedList(&remoteUsers)) ||
+        FAILED(rule3->get_RemoteMachineAuthorizedList(&remoteMachines)) ||
+        FAILED(rule3->get_LocalUserOwner(&localOwner)) ||
+        FAILED(rule3->get_LocalAppPackageId(&appPackage)))
+        return false;
+    if (localUsers.Length() || remoteUsers.Length() ||
+        remoteMachines.Length() || localOwner.Length() || appPackage.Length())
+        return false;
+
+    long secureFlags = 0;
+    return SUCCEEDED(rule3->get_SecureFlags(&secureFlags)) && secureFlags == 0;
+}
+
+HRESULT ConfigureRule(INetFwRule* rule, const RuleSpec& spec, const std::wstring& exePath) {
+    CComPtr<INetFwRule3> rule3;
+    HRESULT hr = rule->QueryInterface(IID_PPV_ARGS(&rule3));
+    if (FAILED(hr) || !rule3) return FAILED(hr) ? hr : E_NOINTERFACE;
+    hr = rule->put_Action(NET_FW_ACTION_BLOCK);
+    if (FAILED(hr)) return hr;
+    hr = rule->put_Direction(spec.direction);
+    if (FAILED(hr)) return hr;
+
+    long oldProtocol = NET_FW_IP_PROTOCOL_ANY;
+    hr = rule->get_Protocol(&oldProtocol);
+    if (FAILED(hr)) return hr;
+
+    // Effacer les restrictions avant de repasser le protocole à ANY. Enabled
+    // n'est modifié qu'après succès : une règle désactivée le reste en cas d'échec.
+    hr = rule->put_ServiceName(nullptr);
+    if (FAILED(hr)) return hr;
+    VARIANT noInterfaces;
+    VariantInit(&noInterfaces);
+    hr = rule->put_Interfaces(noInterfaces);
+    VariantClear(&noInterfaces);
+    if (FAILED(hr)) return hr;
+    hr = rule3->put_LocalAppPackageId(nullptr);
+    if (FAILED(hr)) return hr;
+    if (oldProtocol == 1 || oldProtocol == 58) {   // ICMP / ICMPv6
+        hr = rule->put_IcmpTypesAndCodes(nullptr);
+        if (FAILED(hr)) return hr;
+    }
+    if (oldProtocol == NET_FW_IP_PROTOCOL_TCP || oldProtocol == NET_FW_IP_PROTOCOL_UDP) {
+        hr = rule->put_LocalPorts(nullptr);
+        if (FAILED(hr)) return hr;
+        hr = rule->put_RemotePorts(nullptr);
+        if (FAILED(hr)) return hr;
+    }
+    hr = rule->put_LocalAddresses(CComBSTR(L"*"));
+    if (FAILED(hr)) return hr;
+    hr = rule->put_RemoteAddresses(CComBSTR(L"*"));
+    if (FAILED(hr)) return hr;
+    hr = rule->put_InterfaceTypes(CComBSTR(L"All"));
+    if (FAILED(hr)) return hr;
+    hr = rule3->put_LocalUserAuthorizedList(nullptr);
+    if (FAILED(hr)) return hr;
+    hr = rule3->put_RemoteUserAuthorizedList(nullptr);
+    if (FAILED(hr)) return hr;
+    hr = rule3->put_RemoteMachineAuthorizedList(nullptr);
+    if (FAILED(hr)) return hr;
+    hr = rule3->put_LocalUserOwner(nullptr);
+    if (FAILED(hr)) return hr;
+    hr = rule3->put_SecureFlags(0);
+    if (FAILED(hr)) return hr;
+
+    hr = rule->put_Description(CComBSTR(spec.description));
+    if (FAILED(hr)) return hr;
+    hr = rule->put_ApplicationName(CComBSTR(exePath.c_str()));
+    if (FAILED(hr)) return hr;
+    hr = rule->put_Grouping(CComBSTR(kRuleGroup));
+    if (FAILED(hr)) return hr;
+    hr = rule->put_Profiles(kAllThreeProfiles);
+    if (FAILED(hr)) return hr;
+    hr = rule->put_Protocol(NET_FW_IP_PROTOCOL_ANY);
+    if (FAILED(hr)) return hr;
+    return rule->put_Enabled(VARIANT_TRUE);
 }
 
 } // namespace
@@ -82,34 +192,35 @@ HRESULT Add(const std::wstring& exePath) {
 
     for (const RuleSpec& spec : kRules) {
         CComBSTR name(spec.name);
-        // Replace any stale rule (old exe path, disabled, wrong action).
-        rules->Remove(name);
-
         CComPtr<INetFwRule> rule;
-        hr = CoCreateInstance(CLSID_NetFwRule, nullptr, CLSCTX_INPROC_SERVER,
-                              IID_PPV_ARGS(&rule));
-        if (FAILED(hr) || !rule) return FAILED(hr) ? hr : E_FAIL;
+        HRESULT itemHr = rules->Item(name, &rule);
+        const bool isNew = FAILED(itemHr) || !rule;
+        if (isNew) {
+            rule.Release();
+            hr = CoCreateInstance(CLSID_NetFwRule, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&rule));
+            if (FAILED(hr) || !rule) return FAILED(hr) ? hr : E_FAIL;
+            hr = rule->put_Name(name);
+            if (FAILED(hr)) return hr;
+            hr = rule->put_Action(NET_FW_ACTION_BLOCK);
+            if (FAILED(hr)) return hr;
+            hr = rule->put_Direction(spec.direction);
+            if (FAILED(hr)) return hr;
+            hr = rule->put_Enabled(VARIANT_FALSE);
+            if (FAILED(hr)) return hr;
+            // Ajouter d'abord une règle désactivée rend ports et SecureFlags
+            // modifiables, sans ouvrir de trafic pendant la configuration.
+            hr = rules->Add(rule);
+            if (FAILED(hr)) return hr;
+        }
 
-        hr = rule->put_Name(name);
-        if (FAILED(hr)) return hr;
-        hr = rule->put_Description(CComBSTR(spec.description));
-        if (FAILED(hr)) return hr;
-        hr = rule->put_ApplicationName(CComBSTR(exePath.c_str()));
-        if (FAILED(hr)) return hr;
-        hr = rule->put_Grouping(CComBSTR(kRuleGroup));
-        if (FAILED(hr)) return hr;
-        hr = rule->put_Action(NET_FW_ACTION_BLOCK);
-        if (FAILED(hr)) return hr;
-        hr = rule->put_Direction(spec.direction);
-        if (FAILED(hr)) return hr;
-        hr = rule->put_Enabled(VARIANT_TRUE);
-        if (FAILED(hr)) return hr;
-        hr = rule->put_Profiles(kAllThreeProfiles);
-        if (FAILED(hr)) return hr;
-        hr = rule->put_Protocol(NET_FW_IP_PROTOCOL_ANY);
-        if (FAILED(hr)) return hr;
-        hr = rules->Add(rule);
-        if (FAILED(hr)) return hr;
+        // Une règle existante est modifiée sur place : elle n'est jamais
+        // supprimée avant que son remplacement soit prêt.
+        hr = ConfigureRule(rule, spec, exePath);
+        if (FAILED(hr)) {
+            if (isNew) rules->Remove(name);
+            return hr;
+        }
     }
     return S_OK;
 }

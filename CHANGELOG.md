@@ -4,6 +4,27 @@ Toutes les modifications notables de l'application sont consignées dans ce
 fichier. Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ;
 le numéro de version affiché est celui de `cpp/src/version.h`.
 
+## [Non publié]
+
+### Corrigé
+
+- **Reconstruction des zones** : la hauteur dépliée est préservée, les anciens
+  HWND recyclés ne détruisent plus les nouvelles zones et un échec de création
+  conserve l’état précédent au lieu d’insérer une zone invalide.
+- **Préservation de la configuration** : un `.bad` existant n’est jamais écrasé ;
+  si la copie de secours échoue, l’application s’arrête sans remplacer le fichier
+  original. Les polices trop longues, dimensions excessives, couleurs malformées
+  et fichiers dont la taille dépasse 64 MiB sont mieux validés.
+- **Watcher et rendu** : les handles du watcher ont un propriétaire explicite et
+  son redémarrage attend la fin du thread. Un `Resize` échoué est retenté au lieu
+  de laisser une zone sans surface.
+- **Panneau de réglages** : `WM_DESTROY` termine la boucle modale et permet de
+  rouvrir le panneau normalement.
+- **Pare-feu** : les restrictions d’adresses, ports, interfaces, services,
+  packages, utilisateurs et IPsec sont validées et effacées. Les règles
+  existantes sont modifiées sur place et les nouvelles sont configurées après un
+  ajout initialement désactivé.
+
 ## [1.0.0] — 2026-12-20
 
 ### Ajouté

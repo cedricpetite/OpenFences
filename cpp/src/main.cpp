@@ -264,21 +264,23 @@ static void CreateFence(int x, int y) {
     FenceData fd{ L"f" + std::to_wstring(g_fences.size() + 1),
                   L"Nouvelle zone",
                   x, y, (int)(300 * s), (int)(220 * s) };
-    g_fences.push_back(std::make_unique<FenceWindow>(fd));
+    auto f = std::make_unique<FenceWindow>(fd);
+    if (!f->Hwnd()) return;
     // The ctor starts from the dark defaults; give the new zone the palette
     // currently in force so it matches its neighbours immediately.
-    ApplyPalette(g_fences.back()->GetRender().Appearance(), EffectiveTheme() == 1);
-    g_fences.back()->GetRender().RebuildStyles();
-    g_fences.back()->Redraw();
+    ApplyPalette(f->GetRender().Appearance(), EffectiveTheme() == 1);
+    f->GetRender().RebuildStyles();
+    f->Redraw();
     if (g_floating) {
         // Created while the other zones are lifted: join them on top instead
         // of slipping back into the desktop tree.
-        g_fences.back()->DetachToTopLevel(g_pinOnTop);
+        f->DetachToTopLevel(g_pinOnTop);
     } else if (g_deskHidden || g_extParked) {
         // It was created under the hidden icon list; park it with the rest.
         HWND lv = FindDesktopLV();
-        if (lv) ReparentFence(g_fences.back()->Hwnd(), GetParent(lv));
+        if (lv) ReparentFence(f->Hwnd(), GetParent(lv));
     }
+    g_fences.push_back(std::move(f));
     Config::MarkDirty();
 }
 
@@ -517,10 +519,6 @@ static void RebuildFences() {
     g_pendingFenceDelete = nullptr;
     KillTimer(g_owner, 4);
     KillTimer(g_owner, 5);
-    // The fences are recreated under the fresh icon list; drop the parked
-    // state (the watcher re-parks on the next tick if explorer still hides
-    // the list).
-    g_extParked = false;
     struct Saved {
         FenceData data;
         std::vector<IconEntry> icons;
@@ -536,9 +534,16 @@ static void RebuildFences() {
     // The recreated fences may reuse the old HWND values; undo records and a
     // pending cut would then target the wrong zone.
     FenceWindow::ClearTransientState();
-    g_fences.clear();   // dtors see the dead HWNDs and skip DestroyWindow
+
+    // Construire à part permet de conserver l'ancien état si une création échoue.
+    std::vector<std::unique_ptr<FenceWindow>> rebuilt;
+    rebuilt.reserve(saved.size());
     for (auto& s : saved) {
         auto f = std::make_unique<FenceWindow>(s.data);
+        if (!f->Hwnd()) {
+            SetTimer(g_owner, 4, 1000, nullptr);
+            return;
+        }
         // The appearance lives only in the live render context: carry it
         // over, or the rebuilt fence would silently reset to the defaults
         // and the next save would persist them over the user's settings.
@@ -553,13 +558,21 @@ static void RebuildFences() {
             // GetData() saved the collapsed pill height: restore the full
             // height first so expanding later returns to the real size.
             if (s.expandedH > 0)
-                SetWindowPos(f->Hwnd(), nullptr, 0, 0, 0, s.expandedH,
+                SetWindowPos(f->Hwnd(), nullptr, 0, 0, (int)f->GetRender().Width(), s.expandedH,
                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             f->ToggleCollapse();
         }
         if (g_allHidden) f->Hide();
-        g_fences.push_back(std::move(f));
+        rebuilt.push_back(std::move(f));
     }
+
+    // Ne remplacer l'ancienne génération qu'après validation de toutes les nouvelles.
+    g_fences.clear();
+    g_fences = std::move(rebuilt);
+    // The fences are recreated under the fresh icon list; drop the parked
+    // state (the watcher re-parks on the next tick if explorer still hides
+    // the list).
+    g_extParked = false;
     // The fresh desktop came back with its icons visible; if the user had
     // them hidden, re-hide them (and park the fences on SHELLDLL_DefView
     // again, exactly like ToggleDesktopIcons does).
@@ -858,7 +871,15 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
         bool hadFile = GetFileAttributesW(cfgPath.c_str()) != INVALID_FILE_ATTRIBUTES;
         bool restored = false;
         if (hadFile) {
-            CopyFileW(cfgPath.c_str(), (cfgPath + L".bad").c_str(), FALSE);
+            if (!CopyFileW(cfgPath.c_str(), (cfgPath + L".bad").c_str(), TRUE)) {
+                MessageBoxW(nullptr,
+                    L"Impossible de conserver config.json sous config.json.bad.\n\n"
+                    L"Vérifiez que config.json.bad n'existe pas déjà et que le dossier est accessible, "
+                    L"puis relancez openFences.\n\n"
+                    L"Aucun fichier de configuration n'a été remplacé.",
+                    L"openFences", MB_OK | MB_ICONERROR);
+                return 0;
+            }
             if (Config::BackupAvailable()) {
                 std::wstring msg =
                     L"Le fichier de configuration (config.json) est illisible ou corrompu.\n\n"
@@ -882,8 +903,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
                 { L"f3", L"Projets",
                   (int)(50*s),  (int)(360*s), (int)(280*s), (int)(220*s) },
             };
-            for (auto& fd : fences)
-                g_fences.push_back(std::make_unique<FenceWindow>(fd));
+            for (auto& fd : fences) {
+                auto f = std::make_unique<FenceWindow>(fd);
+                if (f->Hwnd()) g_fences.push_back(std::move(f));
+            }
             // The portable layout promises a config file next to the exe:
             // create it now instead of waiting for the first edit.
             Config::SaveNow();
