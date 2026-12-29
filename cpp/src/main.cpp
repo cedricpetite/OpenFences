@@ -148,6 +148,23 @@ void AddTrayIcon(HWND hwnd) {
                    (LPVOID)(DWORD_PTR)GetCurrentProcessId(), nullptr);
 }
 
+static const wchar_t* SaveFailureText(Config::SaveResult result) {
+    if (result == Config::SaveResult::BackupFailed)
+        return L"Impossible de sauvegarder la configuration précédente. Le fichier existant a été conservé.";
+    return L"Impossible d’enregistrer config.json. Les derniers changements restent en mémoire.";
+}
+
+static void NotifySaveFailure(HWND owner, Config::SaveResult result) {
+    NOTIFYICONDATAW nid{sizeof(nid)};
+    nid.hWnd = owner;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    wcscpy_s(nid.szInfoTitle, L"Configuration non enregistrée");
+    wcscpy_s(nid.szInfo, SaveFailureText(result));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 bool g_allHidden = false;        // extern'd by config.cpp (persisted)
 static bool g_deskHidden = false;
 // Set by WatchDesktopIconVisibility when EXPLORER hid the icon list (desktop
@@ -500,7 +517,15 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
     } else if (cmd == 105) {
         ShowAboutDialog(hwnd);
     } else if (cmd == 102) {
-        Config::SaveNow();   // do not ride on the debounce for a real exit
+        const auto result = Config::SaveNow(); // do not ride on the debounce for a real exit
+        if (result != Config::SaveResult::Saved) {
+            std::wstring text = SaveFailureText(result);
+            text += L"\n\nQuitter sans enregistrer ?";
+            MainNestedOperationGuard nestedGuard;
+            if (MessageBoxW(hwnd, text.c_str(), L"openFences",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
         nid.hWnd = hwnd;
@@ -665,8 +690,7 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 2) {   // desktop icon-size watcher
             // Keep fences alive across explorer's own icon hide/show.
             WatchDesktopIconVisibility();
-            // One live measurement per tick, shared by all fences (the query
-            // opens explorer's process — not worth repeating per fence).
+            // Partager le dernier résultat de la requête asynchrone.
             int px = QueryDesktopIconSizePx();
             for (auto& f : g_fences) {
                 // A fence born while the desktop was missing (explorer still
@@ -680,12 +704,15 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (wp == 3) {   // config save debounce (Config::MarkDirty)
+        if (wp == Config::kSaveTimer || wp == Config::kSaveRetryTimer) {
             // SetTimer creates a PERIODIC timer: without this kill it would
             // keep firing (and rewriting config.json) every 800 ms for the
             // rest of the session after the first change.
-            KillTimer(hwnd, 3);
-            Config::SaveNow();
+            KillTimer(hwnd, wp);
+            const auto result = Config::SaveNow();
+            if (result != Config::SaveResult::Saved &&
+                (wp == Config::kSaveRetryTimer || !SetTimer(hwnd, Config::kSaveRetryTimer, 2000, nullptr)))
+                NotifySaveFailure(hwnd, result);
             return 0;
         }
         if (wp == 4) {   // explorer-restart rebuild deferred behind a modal UI
@@ -761,8 +788,10 @@ LRESULT CALLBACK OwnerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp) {
             // Windows may terminate the process without destroying the owner
             // window; do not leave the latest edits on the debounce timer.
-            KillTimer(hwnd, 3);
-            Config::SaveNow();
+            KillTimer(hwnd, Config::kSaveTimer);
+            KillTimer(hwnd, Config::kSaveRetryTimer);
+            const auto result = Config::SaveNow();
+            if (result != Config::SaveResult::Saved) OutputDebugStringW(SaveFailureText(result));
         }
         return 0;
     case WM_DESTROY:
@@ -801,6 +830,17 @@ static bool IsFirewallHelper() {
     bool helper = argc == 2 && _wcsicmp(argv[1], L"--firewall-rules") == 0;
     LocalFree(argv);
     return helper;
+}
+
+static std::wstring PreserveUnreadableConfig(const std::wstring& path) {
+    const std::wstring base = path + L".bad";
+    for (int i = 0; i < 1000; ++i) {
+        std::wstring backup = i == 0 ? base : base + L"." + std::to_wstring(i);
+        if (CopyFileW(path.c_str(), backup.c_str(), TRUE)) return backup;
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) break;
+    }
+    return {};
 }
 
 static void EnsureFirewallRules(const std::wstring& exePath) {
@@ -871,11 +911,11 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
         bool hadFile = GetFileAttributesW(cfgPath.c_str()) != INVALID_FILE_ATTRIBUTES;
         bool restored = false;
         if (hadFile) {
-            if (!CopyFileW(cfgPath.c_str(), (cfgPath + L".bad").c_str(), TRUE)) {
+            std::wstring preserved = PreserveUnreadableConfig(cfgPath);
+            if (preserved.empty()) {
                 MessageBoxW(nullptr,
-                    L"Impossible de conserver config.json sous config.json.bad.\n\n"
-                    L"Vérifiez que config.json.bad n'existe pas déjà et que le dossier est accessible, "
-                    L"puis relancez openFences.\n\n"
+                    L"Impossible de conserver une copie de config.json.\n\n"
+                    L"Vérifiez que le dossier est accessible, puis relancez openFences.\n\n"
                     L"Aucun fichier de configuration n'a été remplacé.",
                     L"openFences", MB_OK | MB_ICONERROR);
                 return 0;
@@ -885,13 +925,19 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
                     L"Le fichier de configuration (config.json) est illisible ou corrompu.\n\n"
                     L"Restaurer la dernière sauvegarde valide (config.json.bak) ?\n\n"
                     L"Oui : revenir à la sauvegarde.\n"
-                    L"Non : repartir d'une configuration par défaut (le fichier illisible "
-                    L"est conservé sous config.json.bad).";
+                    L"Non : repartir d'une configuration par défaut.\n\n"
+                    L"Copie de l'original : " + preserved;
                 // "Non" par défaut : convention de l'application pour toute
                 // action qui remplace des données.
                 if (MessageBoxW(nullptr, msg.c_str(), L"openFences",
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
                     restored = Config::RestoreBackup() && Config::LoadApp();
+                    if (!restored) {
+                        MessageBoxW(nullptr, L"Impossible de restaurer config.json.bak.",
+                                    L"openFences", MB_OK | MB_ICONERROR);
+                        return 0;
+                    }
+                }
             }
         }
         if (!restored) {
@@ -909,7 +955,10 @@ int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ i
             }
             // The portable layout promises a config file next to the exe:
             // create it now instead of waiting for the first edit.
-            Config::SaveNow();
+            const auto result = Config::SaveNow(hadFile);
+            if (result != Config::SaveResult::Saved &&
+                !SetTimer(g_owner, Config::kSaveRetryTimer, 2000, nullptr))
+                NotifySaveFailure(g_owner, result);
         }
     }
 

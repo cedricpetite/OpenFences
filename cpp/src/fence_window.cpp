@@ -12,7 +12,8 @@
 #include <ole2.h>       // DoDragDrop, IDropSource
 #include <commctrl.h>   // TrackMouseEvent (hover leave tracking)
 #include <cmath>
-#include <new>          // std::nothrow (source-watch context)
+#include <iterator>
+#include <set>
 
 HWND FenceWindow::s_owner = nullptr;
 
@@ -213,7 +214,7 @@ static void CommitUndo(const std::wstring& label, std::vector<IconSnapshot> befo
 static void ApplySnapshots(const std::vector<IconSnapshot>& snaps) {
     for (const auto& s : snaps) {
         FenceWindow* f = FenceFromHwnd(s.hwnd);
-        if (!f) continue;
+        if (!f || f->IsMapped()) continue;
         f->SetIcons(s.icons);
         f->RelayoutIcons();
     }
@@ -257,21 +258,27 @@ void FenceWindow::ClearTransientState() {
     s_iconClipboard.source = nullptr;
 }
 
-// Move `src` into `folder` for a folder-mapped fence. Returns false when the
-// file already lives there or the move failed — the caller then falls back to
-// pinning the icon, so a blocked move never swallows the drop silently.
-static bool MoveIntoFolder(const std::wstring& src, const std::wstring& folder) {
-    if (src.empty() || folder.empty()) return false;
+enum class FolderMove { Rejected, Moved, SourceUnverified };
+
+static FolderMove MoveIntoFolder(const std::wstring& src, const std::wstring& folder) {
+    if (src.empty() || folder.empty()) return FolderMove::Rejected;
     size_t slash = src.find_last_of(L'\\');
-    if (slash == std::wstring::npos || slash + 1 >= src.size()) return false;
+    if (slash == std::wstring::npos || slash + 1 >= src.size()) return FolderMove::Rejected;
     std::wstring dst = folder;
     if (dst.back() != L'\\') dst += L'\\';
     dst += src.substr(slash + 1);
-    if (_wcsicmp(dst.c_str(), src.c_str()) == 0) return false;   // already inside
+    if (_wcsicmp(dst.c_str(), src.c_str()) == 0) return FolderMove::Rejected;
     if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES)
-        return false;                                            // never overwrite
-    // COPY_ALLOWED lets a drop from another volume (or a USB stick) work.
-    return MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED) != FALSE;
+        return FolderMove::Rejected;
+    if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED))
+        return FolderMove::Rejected;
+    // Entre deux volumes, Windows peut réussir la copie sans supprimer la source.
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            return FolderMove::Moved;
+    }
+    return FolderMove::SourceUnverified;
 }
 
 // Copy `src` into `folder` without ever overwriting: on a name clash the copy
@@ -308,12 +315,22 @@ static bool CopyIntoFolder(const std::wstring& src, const std::wstring& folder) 
 // Label shown under a dropped icon: the file name, extension stripped for
 // files (folders may legitimately contain dots such as "v1.2").
 static std::wstring DisplayLabelForPath(const std::wstring& path) {
-    wchar_t display[MAX_PATH] = {};
-    wcsncpy_s(display, PathFindFileNameW(path.c_str()), _TRUNCATE);
+    std::wstring display = PathFindFileNameW(path.c_str());
     DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
-        PathRemoveExtensionW(display);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        const wchar_t* extension = PathFindExtensionW(display.c_str());
+        display.resize(static_cast<size_t>(extension - display.c_str()));
+    }
     return display;
+}
+
+static std::wstring ReadDropPath(HDROP drop, UINT index) {
+    const UINT length = DragQueryFileW(drop, index, nullptr, 0);
+    if (!length) return {};
+    std::wstring path(static_cast<size_t>(length) + 1, L'\0');
+    if (DragQueryFileW(drop, index, path.data(), length + 1) != length) return {};
+    path.resize(length);
+    return path;
 }
 
 static bool HasShellDropFormat(IDataObject* pDataObj) {
@@ -403,9 +420,14 @@ public:
         float dx = (float)dropPt.x, dy = (float)dropPt.y;
 
         std::wstring destFolder = self->SourceFolder();
-        int moved = 0;
+        bool folderChanged = false;
         int attempted = 0;
         bool handled = false;
+        auto movePath = [&](const std::wstring& path) {
+            FolderMove result = MoveIntoFolder(path, destFolder);
+            if (result != FolderMove::Rejected) folderChanged = true;
+            if (result == FolderMove::Moved) s_lastDropAcceptedPaths.push_back(path);
+        };
 
         // CF_HDROP first: Explorer and our own fences both hand over plain
         // filesystem paths. SHCreateShellItemArrayFromDataObject rejects a
@@ -418,14 +440,11 @@ public:
             UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
             attempted = (int)count;
             for (UINT i = 0; i < count; i++) {
-                wchar_t path[MAX_PATH];
-                if (!DragQueryFileW(hdrop, i, path, MAX_PATH)) continue;
+                std::wstring path = ReadDropPath(hdrop, i);
+                if (path.empty()) continue;
                 handled = true;
                 if (!destFolder.empty()) {
-                    if (MoveIntoFolder(path, destFolder)) {
-                        moved++;
-                        s_lastDropAcceptedPaths.push_back(path);
-                    }
+                    movePath(path);
                     continue;
                 }
                 self->AddIcon(DisplayLabelForPath(path), path, dx, dy);
@@ -466,17 +485,14 @@ public:
                 if (displayName.empty()) displayName = parsePath;
 
                 if (!destFolder.empty()) {
-                    if (MoveIntoFolder(parsePath, destFolder)) {
-                        moved++;
-                        s_lastDropAcceptedPaths.push_back(parsePath);
-                    }
+                    movePath(parsePath);
                     continue;
                 }
                 self->AddIcon(displayName, parsePath, dx, dy);
                 s_lastDropAcceptedPaths.push_back(parsePath);
             }
         }
-        if (moved) {
+        if (folderChanged) {
             self->RefreshFromSource();
             InvalidateUndoHistory();
         }
@@ -529,7 +545,7 @@ public:
     explicit FenceDataObject(const std::vector<std::wstring>& paths) {
         size_t bytes = sizeof(DROPFILES);
         for (const auto& p : paths) bytes += (p.size() + 2) * sizeof(wchar_t);
-        m_hdrop = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        m_hdrop = GlobalAlloc(GHND, bytes);
         if (!m_hdrop) return;
         auto* df = (DROPFILES*)GlobalLock(m_hdrop);
         if (!df) { GlobalFree(m_hdrop); m_hdrop = nullptr; return; }
@@ -717,6 +733,7 @@ void FenceWindow::Redraw() {
 
 void FenceWindow::SetIcons(const std::vector<IconEntry>& entries) {
     m_icons = entries;
+    m_render->RetainFileIcons(m_icons);
     PruneSelectionToIcons();
     // The visibility bitmap is indexed by icon index: keep it sized with the
     // list or hit-testing would read past its end.
@@ -1195,12 +1212,32 @@ void FenceWindow::ApplyAutoHeight() {
 void FenceWindow::RelayoutIcons() {
     if (m_collapsed) return;
     if (SearchActive()) { RelayoutFiltered(); return; }
-    std::vector<int> taken;
-    taken.reserve(m_icons.size());
-    for (auto& ic : m_icons) {
-        int cell = FindFreeCell(CellOf(ic), taken);
-        PlaceIconAt(ic, cell);
-        taken.push_back(cell);
+    if (m_render->Appearance().displayMode == 1 && !m_icons.empty()) {
+        // En liste, préserver la ligne la plus proche sans balayer des carrés
+        // autour de chaque icône. À distance égale, garder la ligne supérieure.
+        std::set<int> freeRows;
+        const int rows = GetIconGrid().rows;
+        for (int row = 0; row < rows; ++row)
+            freeRows.insert(freeRows.end(), row);
+        for (auto& ic : m_icons) {
+            int preferred = CellOf(ic);
+            auto row = freeRows.lower_bound(preferred);
+            if (row != freeRows.begin()) {
+                auto above = std::prev(row);
+                if (row == freeRows.end() || preferred - *above <= *row - preferred)
+                    row = above;
+            }
+            PlaceIconAt(ic, *row);
+            freeRows.erase(row);
+        }
+    } else {
+        std::vector<int> taken;
+        taken.reserve(m_icons.size());
+        for (auto& ic : m_icons) {
+            int cell = FindFreeCell(CellOf(ic), taken);
+            PlaceIconAt(ic, cell);
+            taken.push_back(cell);
+        }
     }
     ApplyAutoHeight();
     Redraw();
@@ -1363,6 +1400,7 @@ void FenceWindow::RemoveIconsByPath(const std::vector<std::wstring>& paths) {
         }
     }
     if (!changed) return;
+    m_render->RetainFileIcons(m_icons);
     m_hoverIcon = -1;
     if (SearchActive()) RebuildFilter();
     ApplyAutoHeight();
@@ -1394,22 +1432,18 @@ void FenceWindow::PasteClipboard() {
         touched.push_back(s_iconClipboard.source);
     auto undo = CaptureUndo(touched);
     std::wstring folder = SourceFolder();
-    int moved = 0;
-    bool realFileOperation = false;
+    bool folderChanged = false;
     std::vector<std::wstring> pastedFromCut;
     for (const auto& ce : s_iconClipboard.entries) {
         if (!folder.empty()) {
             // Mapped fence: the folder listing is the truth, so the paste
             // must touch the real files - move for a cut, copy for a copy.
             if (s_iconClipboard.cut) {
-                if (MoveIntoFolder(ce.path, folder)) {
-                    moved++;
-                    realFileOperation = true;
-                    pastedFromCut.push_back(ce.path);
-                }
+                FolderMove result = MoveIntoFolder(ce.path, folder);
+                if (result != FolderMove::Rejected) folderChanged = true;
+                if (result == FolderMove::Moved) pastedFromCut.push_back(ce.path);
             } else if (CopyIntoFolder(ce.path, folder)) {
-                moved++;
-                realFileOperation = true;
+                folderChanged = true;
             }
             continue;
         }
@@ -1420,7 +1454,7 @@ void FenceWindow::PasteClipboard() {
         AddIcon(ce.name, ce.path, (float)kGridPad, ContentTop() + kGridPad);
         pastedFromCut.push_back(ce.path);
     }
-    if (moved) RefreshFromSource();
+    if (folderChanged) RefreshFromSource();
 
     if (s_iconClipboard.cut) {
         HWND srcHwnd = s_iconClipboard.source;
@@ -1428,12 +1462,16 @@ void FenceWindow::PasteClipboard() {
             auto* src = (FenceWindow*)GetWindowLongPtr(srcHwnd, GWLP_USERDATA);
             if (src) src->RemoveIconsByPath(pastedFromCut);
         }
-        // A cut is consumed by its paste; a copy stays for repeated pastes.
-        s_iconClipboard.entries.clear();
-        s_iconClipboard.cut = false;
-        s_iconClipboard.source = nullptr;
+        // Une collision n'oblige pas à couper de nouveau les entrées refusées.
+        std::erase_if(s_iconClipboard.entries, [&](const ClipboardEntry& entry) {
+            return ContainsPath(pastedFromCut, entry.path);
+        });
+        if (s_iconClipboard.entries.empty()) {
+            s_iconClipboard.cut = false;
+            s_iconClipboard.source = nullptr;
+        }
     }
-    if (realFileOperation) InvalidateUndoHistory();
+    if (folderChanged) InvalidateUndoHistory();
     else CommitUndo(L"Coller", std::move(undo));
 }
 
@@ -1617,19 +1655,21 @@ void FenceWindow::RestoreAnchor() {
     if (!GetWindowRect(m_hwnd, &wr)) return;
 
     int w = (int)m_render->Width(), h = (int)m_render->Height();
+    if (w <= 0 || h <= 0) return;
 
-    // An anchor that touches no monitor at all (its monitor was unplugged,
-    // or the config was saved under a different topology) would leave the
-    // fence unreachable — park it on the nearest monitor's work area. A
-    // fence the user dragged only partially off-screen still intersects its
-    // monitor, so deliberate placements are left alone.
-    RECT anchor{ m_x, m_y, m_x + w, m_y + h };
-    POINT c{ m_x + w / 2, m_y + h / 2 };
+    // Une zone peut toucher l'écran sans qu'on puisse saisir son titre.
+    // Garder les placements partiels tant que la barre reste accessible.
+    const int titleH = std::clamp(static_cast<int>(m_render->Appearance().titleH), 1, h);
+    const int gripWidth = std::min(w, 64);
+    const int gripHeight = std::min(titleH, 16);
+    RECT anchor{ m_x, m_y, m_x + w, m_y + titleH };
+    POINT c{ m_x + w / 2, m_y + titleH / 2 };
     HMONITOR mon = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(mi) };
     RECT hit = {};
     if (mon && GetMonitorInfoW(mon, &mi) &&
-        !IntersectRect(&hit, &anchor, &mi.rcMonitor)) {
+        (!IntersectRect(&hit, &anchor, &mi.rcWork) ||
+         hit.right - hit.left < gripWidth || hit.bottom - hit.top < gripHeight)) {
         RECT wa = mi.rcWork;
         int nx = (std::min)((std::max)(m_x, (int)wa.left),
                             (std::max)((int)wa.left, (int)wa.right - w));
@@ -1943,95 +1983,95 @@ void FenceWindow::ClearSearch() {
 // object the thread was still using). The thread closes its handles and frees
 // the context itself, so abandoning it only delays cleanup, never corrupts it.
 namespace {
+constexpr UINT_PTR kSourceWatchRetryTimer = 7;
+constexpr UINT kSourceWatchRetryMs = 2000;
+UINT_PTR s_nextSourceWatchId = 0;
+
 struct SourceWatchCtx {
-    HWND  hwnd;
+    HWND hwnd;
+    UINT_PTR id;
     HANDLE stop;
-    HANDLE change;
+    std::wstring folder;
 };
 } // namespace
 
 DWORD WINAPI FenceWindow::ChangeThreadProc(LPVOID param) {
-    auto* ctx = (SourceWatchCtx*)param;
-    HANDLE handles[2] = { ctx->stop, ctx->change };
-    for (;;) {
-        DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        if (result == WAIT_OBJECT_0) break;   // arrêt demandé par l'UI
-        if (result != WAIT_OBJECT_0 + 1) {
-            // Réveiller l'UI pour qu'elle recrée un watcher sain.
-            if (IsWindow(ctx->hwnd)) PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 1, 0);
-            break;
+    std::unique_ptr<SourceWatchCtx> ctx(static_cast<SourceWatchCtx*>(param));
+    HANDLE change = FindFirstChangeNotificationW(
+        ctx->folder.c_str(), FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+        FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
+        FILE_NOTIFY_CHANGE_ATTRIBUTES);
+    bool stopped = false;
+    if (change != INVALID_HANDLE_VALUE) {
+        HANDLE handles[] = { ctx->stop, change };
+        // Rafraîchir après l'abonnement ferme la fenêtre entre lecture et surveillance.
+        PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 0, static_cast<LPARAM>(ctx->id));
+        for (;;) {
+            DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            stopped = result == WAIT_OBJECT_0;
+            if (result != WAIT_OBJECT_0 + 1 || !FindNextChangeNotification(change)) break;
+            PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 0, static_cast<LPARAM>(ctx->id));
         }
-        if (IsWindow(ctx->hwnd)) PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 0, 0);
-        if (!FindNextChangeNotification(ctx->change)) {
-            if (IsWindow(ctx->hwnd)) PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 1, 0);
-            break;
-        }
+        FindCloseChangeNotification(change);
     }
-    FindCloseChangeNotification(ctx->change);
     CloseHandle(ctx->stop);
-    delete ctx;
+    if (!stopped)
+        PostMessage(ctx->hwnd, WM_FENCE_REFRESH, 1, static_cast<LPARAM>(ctx->id));
     return 0;
 }
 
 void FenceWindow::StartSourceWatch() {
-    if (m_sourceFolder.empty() || m_changeThread) return;
-    HANDLE change = FindFirstChangeNotificationW(
-        m_sourceFolder.c_str(), FALSE,
-        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
-        FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
-        FILE_NOTIFY_CHANGE_ATTRIBUTES);
-    if (change == INVALID_HANDLE_VALUE) return;
+    if (m_sourceFolder.empty() || m_sourceWatchId || !m_hwnd) return;
+    auto ctx = std::make_unique<SourceWatchCtx>();
+    ctx->hwnd = m_hwnd;
+    ctx->id = ++s_nextSourceWatchId;
+    ctx->folder = m_sourceFolder;
     HANDLE stop = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!stop) {
-        FindCloseChangeNotification(change);
+        SetTimer(m_hwnd, kSourceWatchRetryTimer, kSourceWatchRetryMs, nullptr);
         return;
     }
     // L'UI garde stop ; le thread reçoit un duplicata qu'il fermera seul.
     // Un timeout ne peut donc plus laisser l'UI avec un handle déjà fermé.
-    HANDLE threadStop = nullptr;
-    if (!DuplicateHandle(GetCurrentProcess(), stop, GetCurrentProcess(), &threadStop,
+    if (!DuplicateHandle(GetCurrentProcess(), stop, GetCurrentProcess(), &ctx->stop,
                          0, FALSE, DUPLICATE_SAME_ACCESS)) {
         CloseHandle(stop);
-        FindCloseChangeNotification(change);
+        SetTimer(m_hwnd, kSourceWatchRetryTimer, kSourceWatchRetryMs, nullptr);
         return;
     }
-    auto* ctx = new (std::nothrow) SourceWatchCtx;
-    if (!ctx) {
-        CloseHandle(threadStop);
-        CloseHandle(stop);
-        FindCloseChangeNotification(change);
-        return;
-    }
-    ctx->hwnd = m_hwnd;
-    ctx->stop = threadStop;
-    ctx->change = change;
-    m_changeThread = CreateThread(nullptr, 0, ChangeThreadProc, ctx, 0, nullptr);
-    if (!m_changeThread) {
+    const UINT_PTR watchId = ctx->id;
+    auto* threadCtx = ctx.release();
+    HANDLE thread = CreateThread(nullptr, 0, ChangeThreadProc, threadCtx, 0, nullptr);
+    if (!thread) {
         // The thread never started: reclaim what we just allocated.
-        CloseHandle(ctx->stop);
+        CloseHandle(threadCtx->stop);
         CloseHandle(stop);
-        FindCloseChangeNotification(ctx->change);
-        delete ctx;
+        delete threadCtx;
+        SetTimer(m_hwnd, kSourceWatchRetryTimer, kSourceWatchRetryMs, nullptr);
         return;
     }
-    m_changeHandle = change;
+    // Le contexte appartient au thread, y compris si l'UI change de dossier.
+    CloseHandle(thread);
+    m_sourceWatchId = watchId;
     m_stopEvent = stop;
 }
 
 void FenceWindow::StopSourceWatch() {
-    if (!m_changeThread) return;
-    if (m_stopEvent) SetEvent(m_stopEvent);
-    // Même après un timeout, le thread possède ses propres handles et les
-    // libère en sortant. Fermer ceux de l'UI est donc sans risque.
-    WaitForSingleObject(m_changeThread, 5000);
-    CloseHandle(m_changeThread);
-    if (m_stopEvent) CloseHandle(m_stopEvent);
-    m_changeThread = nullptr;
-    m_stopEvent = nullptr;
-    m_changeHandle = INVALID_HANDLE_VALUE;
+    if (m_hwnd && GetWindowLongPtrW(m_hwnd, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this)) {
+        KillTimer(m_hwnd, kSourceWatchRetryTimer);
+        KillTimer(m_hwnd, 5);
+    }
+    m_sourceWatchId = 0;
+    if (m_stopEvent) {
+        SetEvent(m_stopEvent);
+        CloseHandle(m_stopEvent);
+        m_stopEvent = nullptr;
+    }
 }
 
 void FenceWindow::MapToFolder(const std::wstring& folderPath) {
+    if (folderPath != m_sourceFolder) InvalidateUndoHistory();
     StopSourceWatch();
     if (folderPath.empty()) {
         m_refreshPending = false;
@@ -2115,6 +2155,7 @@ void FenceWindow::EnumerateSourceFolder(bool keepPositions) {
     }
 
     m_icons = std::move(newIcons);
+    m_render->RetainFileIcons(m_icons);
     ApplySort();
     if (SearchActive()) RebuildFilter();
     else              RelayoutIcons();
@@ -2515,20 +2556,21 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         float dx = (float)dropPt.x, dy = (float)dropPt.y;
 
         std::wstring destFolder = self->SourceFolder();
-        int moved = 0;
+        bool folderChanged = false;
         UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
         for (UINT i = 0; i < count; i++) {
-            WCHAR path[MAX_PATH];
-            if (!DragQueryFileW(hdrop, i, path, MAX_PATH)) continue;
+            std::wstring path = ReadDropPath(hdrop, i);
+            if (path.empty()) continue;
             if (!destFolder.empty()) {
-                if (MoveIntoFolder(path, destFolder)) moved++;
+                if (MoveIntoFolder(path, destFolder) != FolderMove::Rejected)
+                    folderChanged = true;
                 continue;
             }
             std::wstring display = DisplayLabelForPath(path);
             if (!display.empty())
                 self->AddIcon(display, path, dx, dy);
         }
-        if (moved) {
+        if (folderChanged) {
             self->RefreshFromSource();
             InvalidateUndoHistory();
         }
@@ -2555,6 +2597,24 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         return EdgeHit(hwnd, self->m_collapsed, self->m_autoHeight, p.x, p.y); }();
             SetCursor(LoadCursorW(nullptr, CursorForHT(ht)));
             return TRUE;
+        }
+        return DefWindowProc(hwnd, msg, wp, lp);
+    }
+    case WM_WINDOWPOSCHANGING: {
+        auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+        if (self && !(pos->flags & SWP_NOSIZE) && pos->cx > 0 && pos->cy > 0) {
+            int w = std::min(pos->cx, kMaxFenceDimension);
+            int h = std::min(pos->cy, kMaxFenceDimension);
+            // Une zone repliée doit aussi pouvoir allouer sa surface dépliée.
+            if (self->m_collapsed || (self->m_resizeMask && !(self->m_resizeMask & 12))) {
+                int expanded = std::max(h, self->ExpandedHeight());
+                w = std::min(w, kMaxFencePixels / expanded);
+            }
+            h = std::min(h, kMaxFencePixels / w);
+            if (self->m_resizeMask & 1) pos->x += pos->cx - w;
+            if (self->m_resizeMask & 4) pos->y += pos->cy - h;
+            pos->cx = w;
+            pos->cy = h;
         }
         return DefWindowProc(hwnd, msg, wp, lp);
     }
@@ -3152,7 +3212,8 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             sel.erase(std::remove_if(sel.begin(), sel.end(), [&](const std::wstring& p) {
                 return lstrcmpiW(p.c_str(), self->m_icons[idx].path.c_str()) == 0;
             }), sel.end());
-            self->m_icons.erase(self->m_icons.begin() + idx);
+                        self->m_icons.erase(self->m_icons.begin() + idx);
+                        self->m_render->RetainFileIcons(self->m_icons);
             if (self->m_hoverIcon == idx)      self->m_hoverIcon = -1;
             else if (self->m_hoverIcon > idx)  self->m_hoverIcon--;
             if (self->SearchActive()) self->RebuildFilter();
@@ -3739,18 +3800,21 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             } else {
                 SetTimer(hwnd, 6, 1000, nullptr);
             }
+        } else if (wp == kSourceWatchRetryTimer) {
+            KillTimer(hwnd, kSourceWatchRetryTimer);
+            self->StartSourceWatch();
         }
         return 0;
 
     case WM_FENCE_REFRESH:
-        if (self) {
+        if (self && self->m_sourceWatchId != 0 &&
+            self->m_sourceWatchId == static_cast<UINT_PTR>(lp)) {
             if (wp == 1) {
-                // Le message d'erreur suit la sortie du thread : attendre cette
-                // sortie avant de recréer le watcher évite toute course au redémarrage.
                 self->StopSourceWatch();
-                self->StartSourceWatch();
+                SetTimer(hwnd, kSourceWatchRetryTimer, kSourceWatchRetryMs, nullptr);
+            } else {
+                SetTimer(hwnd, 5, 500, nullptr);
             }
-            SetTimer(hwnd, 5, 500, nullptr);
         }
         return 0;
 

@@ -173,7 +173,8 @@ Avant chaque écriture, la dernière version valide est conservée dans
 jamais cette sauvegarde. Si `config.json` devient illisible au démarrage et
 qu'une sauvegarde valide existe, l'application propose de la restaurer
 (bouton « Non » par défaut). Le fichier illisible est de toute façon conservé
-sous **`config.json.bad`** ; en cas de refus ou sans sauvegarde valide,
+sous **`config.json.bad`** (ou **`config.json.bad.1`**, etc., si ce nom existe) ;
+en cas de refus ou sans sauvegarde valide,
 l'application repart d'une configuration par défaut plutôt que de refuser de
 démarrer.
 

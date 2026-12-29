@@ -50,7 +50,7 @@ target_include_directories(openfences PRIVATE src)
 target_link_libraries(openfences PRIVATE
     d2d1 dwrite windowscodecs
     ole32 oleaut32 shlwapi shell32 comctl32 comdlg32
-    advapi32
+    advapi32 uuid
     nlohmann_json::nlohmann_json
 )
 

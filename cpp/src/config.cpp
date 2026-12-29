@@ -71,16 +71,23 @@ std::wstring FromUtf8(const std::string& s) {
 // validation. Rejects implausible sizes instead of allocating gigabytes:
 // a real config is a few KB. GetFileSizeEx keeps the full 64-bit size so a
 // huge file cannot wrap around the 64 MiB guard.
-bool ReadWholeFile(const std::wstring& path, std::string& out) {
+constexpr size_t kMaxConfigBytes = 64ULL * 1024 * 1024;
+enum class FileRead { Ok, Missing, Unreadable };
+
+FileRead ReadWholeFile(const std::wstring& path, std::string& out) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
                            nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            ? FileRead::Missing : FileRead::Unreadable;
+    }
     LARGE_INTEGER fileSize = {};
     if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart < 0 ||
-        fileSize.QuadPart > 64LL * 1024LL * 1024LL) {
+        static_cast<ULONGLONG>(fileSize.QuadPart) > kMaxConfigBytes) {
         CloseHandle(h);
-        return false;
+        return FileRead::Unreadable;
     }
     DWORD size = (DWORD)fileSize.QuadPart;
     out.resize(size);
@@ -89,9 +96,9 @@ bool ReadWholeFile(const std::wstring& path, std::string& out) {
     CloseHandle(h);
     if (!ok || got != size) {
         out.clear();
-        return false;
+        return FileRead::Unreadable;
     }
-    return true;
+    return FileRead::Ok;
 }
 
 // A config or backup is only trusted when it parses with the root shape
@@ -103,7 +110,7 @@ bool HasValidConfigShape(const json& j) {
 
 bool IsValidConfigFile(const std::wstring& path) {
     std::string txt;
-    if (!ReadWholeFile(path, txt)) return false;
+    if (ReadWholeFile(path, txt) != FileRead::Ok) return false;
     json j = json::parse(txt.begin(), txt.end(), nullptr, false);
     return !j.is_discarded() && HasValidConfigShape(j);
 }
@@ -114,6 +121,23 @@ bool CopyFileAtomic(const std::wstring& src, const std::wstring& dst) {
     std::wstring tmp = dst + L".tmp";
     if (!CopyFileW(src.c_str(), tmp.c_str(), FALSE)) return false;
     if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool WriteFileAtomic(const std::wstring& path, const std::string& text) {
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    DWORD size = static_cast<DWORD>(text.size());
+    BOOL ok = WriteFile(h, text.data(), size, &written, nullptr);
+    CloseHandle(h);
+    if (!ok || written != size ||
+        !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tmp.c_str());
         return false;
     }
@@ -195,14 +219,15 @@ void LoadFence(const json& jf) {
     fd.h     = jf.value("h", 0);
     fd.autoSort = jf.value("autoSort", false);
     fd.autoHeight = jf.value("autoHeight", false);
-    // Accepte un écran 8K, mais refuse les allocations WIC/DIB extravagantes
-    // d'un fichier édité à la main. L'entrée brute est conservée comme orpheline.
-    const long long pixels = (long long)fd.w * fd.h;
-    if (fd.w < 40 || fd.h < 20 || fd.w > 7680 || fd.h > 7680 ||
-        pixels > 33554432LL) {
+    // Des dimensions trop petites signalent une entrée mal formée.
+    if (fd.w < 40 || fd.h < 20) {
         g_orphans.push_back(jf);
         return;
     }
+    // Les versions précédentes pouvaient enregistrer des zones trop grandes.
+    // Réduire leur surface plutôt que rendre leur contenu inaccessible.
+    fd.w = std::min(fd.w, kMaxFenceDimension);
+    fd.h = std::min(fd.h, std::min(kMaxFenceDimension, kMaxFencePixels / fd.w));
 
     auto f = std::make_unique<FenceWindow>(fd);
     if (!f->Hwnd()) {                     // no desktop host right now
@@ -300,7 +325,7 @@ const std::wstring& Path() {
     return p;
 }
 
-bool SaveNow() {
+SaveResult SaveNow(bool unreadableCopyPreserved) {
     json j;
     j["version"]  = 1;
     j["hideAll"]  = g_allHidden;
@@ -317,6 +342,7 @@ bool SaveNow() {
     j["fences"] = std::move(fences);
     // Indented on purpose: the tray menu invites users to open this file.
     std::string txt = j.dump(2);
+    if (txt.size() > kMaxConfigBytes) return SaveResult::WriteFailed;
 
     // Atomic replace next to the exe: write .tmp, then rename over the real
     // file (the exe directory always exists, so no directory creation).
@@ -324,24 +350,17 @@ bool SaveNow() {
     // Keep the last known-good file as config.json.bak before overwriting
     // it. Only a current file that still parses is promoted, so a corrupt
     // config.json can never replace the last good backup.
-    if (IsValidConfigFile(path))
-        CopyFileAtomic(path, path + L".bak");
-    std::wstring tmp = path + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, txt.data(), (DWORD)txt.size(), &written, nullptr);
-    CloseHandle(h);
-    if (!ok || written != (DWORD)txt.size()) {
-        DeleteFileW(tmp.c_str());
-        return false;
+    std::string previous;
+    FileRead read = ReadWholeFile(path, previous);
+    if (read == FileRead::Unreadable && !unreadableCopyPreserved)
+        return SaveResult::BackupFailed;
+    if (read == FileRead::Ok) {
+        if (previous == txt) return SaveResult::Saved;
+        json prior = json::parse(previous, nullptr, false);
+        if (HasValidConfigShape(prior) && !WriteFileAtomic(path + L".bak", previous))
+            return SaveResult::BackupFailed;
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmp.c_str());
-        return false;
-    }
-    return true;
+    return WriteFileAtomic(path, txt) ? SaveResult::Saved : SaveResult::WriteFailed;
 }
 
 void MarkDirty() {
@@ -349,12 +368,13 @@ void MarkDirty() {
     if (!owner) return;
     // Same-ID SetTimer restarts the countdown — a burst of changes (a drag
     // fires dozens) collapses into one write once things go quiet.
-    SetTimer(owner, 3, 800, nullptr);
+    KillTimer(owner, kSaveRetryTimer);
+    SetTimer(owner, kSaveTimer, 800, nullptr);
 }
 
 bool LoadApp() {
     std::string txt;
-    if (!ReadWholeFile(Path(), txt)) return false;
+    if (ReadWholeFile(Path(), txt) != FileRead::Ok) return false;
 
     // allow_exceptions=false: a corrupt file degrades to "no config", and
     // the caller falls back to the defaults instead of failing to start.

@@ -147,6 +147,7 @@ public:
     }
 
     FenceAppearance& Appearance() { return m_app; }
+    void RetainFileIcons(const std::vector<IconEntry>& icons);
 
     // Raw access for custom drawing (the settings panel paints its own UI).
     ID2D1RenderTarget* Target() const { return m_d2dTarget.p; }
@@ -229,6 +230,7 @@ private:
     struct CachedIcon {
         CComPtr<ID2D1Bitmap> bmp;
         ULONGLONG retryAt = 0;   // failed load: retry once this tick is past
+        ULONGLONG lastUse = 0;
     };
     std::unordered_map<std::wstring, CachedIcon> m_iconCache;
 

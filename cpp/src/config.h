@@ -20,12 +20,13 @@ namespace Config {
 /// Full path of the settings file (config.json next to the executable).
 const std::wstring& Path();
 
-/// Serialize the current app state to Path(). Atomic: writes a .tmp file
-/// first, then renames it over the target, so a crash mid-write can never
-/// corrupt the existing settings. Returns false when nothing could be
-/// written (read-only folder, sharing, …) — callers treat saves as
-/// best-effort and never surface the failure to the user.
-bool SaveNow();
+enum class SaveResult { Saved, BackupFailed, WriteFailed };
+
+/// Sauvegarde atomique. Si la copie de secours échoue, l'original reste intact.
+SaveResult SaveNow(bool unreadableCopyPreserved = false);
+
+inline constexpr UINT_PTR kSaveTimer = 3;
+inline constexpr UINT_PTR kSaveRetryTimer = 6;
 
 /// Schedule a debounced SaveNow (~0.8 s after the last change) on the owner
 /// window's timer-3. Safe to call from any interaction handler.

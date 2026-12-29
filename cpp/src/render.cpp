@@ -1,13 +1,16 @@
 #include "render.h"
-#include "fence_window.h"   // FenceWindow::DesktopHost (desktop tree discovery)
 #include "icon_extract.h"
 #include <shellapi.h>
 #include <shlobj.h>
-#include <commctrl.h>       // LVM_GETITEMRECT / LVIR_ICON
+#include <exdisp.h>
+#include <shlguid.h>
 #include <commoncontrols.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cstdint>
+#include <string_view>
+#include <unordered_set>
 #include <wchar.h>
 
 RenderContext::RenderContext(UINT w, UINT h) : m_width(w), m_height(h) {
@@ -76,61 +79,71 @@ void RenderContext::ScaleAppearance() {
     m_app.imgSize  *= s;
 }
 
-int QueryDesktopIconSizePx() {
-    // Fences should read like the desktop itself, so this asks the desktop's
-    // own listview how big its icons currently are. Handle-based APIs do not
-    // cross the process boundary into explorer (its HIMAGELIST is unusable
-    // here), but LVM_GETITEMRECT can be made to: the RECT it fills lives in
-    // *explorer's* address space, allocated by us. The LVIR_ICON height is
-    // the drawn glyph size plus a fixed 4px of vertical padding — measured
-    // live: medium icons (48px glyphs at 150% DPI) report 52, and Ctrl+wheel
-    // zoomed to the jumbo plateau (256px) reports 259. Explorer coordinates
-    // are physical pixels (Progman runs Per-Monitor-V2 aware), matching this
-    // render target's 1-DIP-1-pixel layout.
-    HWND lv = FenceWindow::DesktopHost();
-    wchar_t cls[64] = {};
-    if (!lv || !GetClassNameW(lv, cls, 64) || wcscmp(cls, L"SysListView32"))
-        lv = nullptr;   // DesktopHost falls back to Progman when the list is gone
-    if (lv) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(lv, &pid);
-        HANDLE proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ |
-                                  PROCESS_VM_WRITE, FALSE, pid);
-        if (proc) {
-            int height = 0;
-            void* mem = VirtualAllocEx(proc, nullptr, sizeof(RECT),
-                                       MEM_COMMIT, PAGE_READWRITE);
-            if (mem) {
-                RECT in = {};
-                in.left = LVIR_ICON;   // LVM_GETITEMRECT reads the kind here
-                if (WriteProcessMemory(proc, mem, &in, sizeof(RECT), nullptr)) {
-                    DWORD_PTR res = 0;
-                    if (SendMessageTimeoutW(lv, LVM_GETITEMRECT, 0, (LPARAM)mem,
-                                            SMTO_ABORTIFHUNG, 250, &res) && res) {
-                        RECT back = {};
-                        if (ReadProcessMemory(proc, mem, &back, sizeof(RECT), nullptr))
-                            height = (int)(back.bottom - back.top);
-                    }
-                }
-                VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
-            }
-            CloseHandle(proc);
-            if (height >= 20) return height - 4;
-        }
+namespace {
+std::atomic<int> s_desktopIconSize{0};
+std::atomic<bool> s_desktopIconQueryPending{false};
+
+int ReadDesktopIconSize() {
+    CComPtr<IShellWindows> shell;
+    if (FAILED(shell.CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER)))
+        return 0;
+    CComVariant desktop(CSIDL_DESKTOP), root;
+    long desktopHwnd = 0;
+    CComPtr<IDispatch> dispatch;
+    if (FAILED(shell->FindWindowSW(&desktop, &root, SWC_DESKTOP, &desktopHwnd,
+                                  SWFO_NEEDDISPATCH, &dispatch)) || !dispatch)
+        return 0;
+    CComQIPtr<IServiceProvider> provider(dispatch);
+    CComPtr<IShellBrowser> browser;
+    if (!provider || FAILED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) ||
+        !browser)
+        return 0;
+    CComPtr<IShellView> view;
+    if (FAILED(browser->QueryActiveShellView(&view)) || !view) return 0;
+    CComQIPtr<IFolderView2> folder(view);
+    FOLDERVIEWMODE mode = FVM_AUTO;
+    int size = 0;
+    if (!folder || FAILED(folder->GetViewModeAndIconSize(&mode, &size))) return 0;
+    return size;
+}
+
+DWORD WINAPI ProbeDesktopIconSize(void* shell) {
+    int size = 0;
+    if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+        size = ReadDesktopIconSize();
+        CoUninitialize();
     }
-    // Live read unavailable (explorer restarting, list empty, access
-    // denied): fall back to the persisted IconSize. Explorer writes it
-    // lazily, so it lags a wheel-zoom session — but it is still right after
-    // View-menu changes and boots, which is when this path runs.
+    if (GetShellWindow() != static_cast<HWND>(shell)) size = 0;
+    s_desktopIconSize.store(size);
+    s_desktopIconQueryPending.store(false);
+    return 0;
+}
+} // namespace
+
+int QueryDesktopIconSizePx() {
+    // Explorer peut bloquer un appel COM. Une seule requête en attente suffit,
+    // même si plusieurs fenêtres ont besoin de la taille au même moment.
+    static ULONGLONG nextProbe = 0;
+    HWND shell = GetShellWindow();
+    const ULONGLONG now = GetTickCount64();
+    if (shell && now >= nextProbe && !s_desktopIconQueryPending.exchange(true)) {
+        nextProbe = now + 750;
+        if (!QueueUserWorkItem(ProbeDesktopIconSize, shell, WT_EXECUTELONGFUNCTION))
+            s_desktopIconQueryPending.store(false);
+    }
+    const int live = shell ? s_desktopIconSize.load() : 0;
+    if (live > 0) return live;
+
+    // Le registre couvre le démarrage et le redémarrage d'Explorer.
     DWORD logical = 0, cb = sizeof(logical);
     if (RegGetValueW(HKEY_CURRENT_USER,
             L"Software\\Microsoft\\Windows\\Shell\\Bags\\1\\Desktop",
             L"IconSize", RRF_RT_DWORD, nullptr, &logical, &cb) == ERROR_SUCCESS
         && logical >= 16 && logical <= 256) {
         HDC hdc = GetDC(nullptr);
-        float dpi = (float)GetDeviceCaps(hdc, LOGPIXELSX);
-        ReleaseDC(nullptr, hdc);
-        return (int)(logical * (dpi / 96.0f) + 0.5f);
+        const int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 0;
+        if (hdc) ReleaseDC(nullptr, hdc);
+        return MulDiv(static_cast<int>(logical), dpi > 0 ? dpi : 96, 96);
     }
     return 0;
 }
@@ -465,12 +478,27 @@ CComPtr<ID2D1Bitmap> RenderContext::TryLoadIcon(int iconIndex, int imgList,
     return MakeBitmapFromPixels(px.data(), w, h);
 }
 
+void RenderContext::RetainFileIcons(const std::vector<IconEntry>& icons) {
+    if (m_iconCache.empty()) return;
+    std::unordered_set<std::wstring_view> paths;
+    paths.reserve(icons.size());
+    for (const auto& icon : icons) paths.emplace(icon.path);
+    std::erase_if(m_iconCache, [&](const auto& entry) { return !paths.contains(entry.first); });
+}
+
 ID2D1Bitmap* RenderContext::LoadFileIcon(const std::wstring& filePath) {
+    constexpr size_t kMaxCachedIcons = 512;
+    const ULONGLONG now = GetTickCount64();
     auto it = m_iconCache.find(filePath);
     if (it != m_iconCache.end()) {
-        if (it->second.bmp || GetTickCount64() < it->second.retryAt)
+        it->second.lastUse = now;
+        if (it->second.bmp || now < it->second.retryAt)
             return it->second.bmp.p;
         // Stale failure: fall through and ask the shell again.
+    } else if (m_app.displayMode == 1 && m_iconCache.size() >= kMaxCachedIcons) {
+        auto oldest = std::min_element(m_iconCache.begin(), m_iconCache.end(),
+            [](const auto& a, const auto& b) { return a.second.lastUse < b.second.lastUse; });
+        m_iconCache.erase(oldest);
     }
 
     CComPtr<ID2D1Bitmap> d2dIcon;
@@ -515,7 +543,8 @@ ID2D1Bitmap* RenderContext::LoadFileIcon(const std::wstring& filePath) {
     // a transient failure must not blank the glyph forever.
     CachedIcon& entry = m_iconCache[filePath];
     entry.bmp = d2dIcon;
-    entry.retryAt = d2dIcon ? 0 : GetTickCount64() + 2000;
+    entry.lastUse = now;
+    entry.retryAt = d2dIcon ? 0 : now + 2000;
     return entry.bmp.p;
 }
 
@@ -1061,6 +1090,10 @@ bool RenderContext::DrawFence(const std::wstring& title,
             int i = view && view->filter ? (*view->filter)[vi] : vi;
             if (i < 0 || i >= (int)icons.size()) continue;
             float cx = icons[i].x, cy = icons[i].y;
+            // L'extraction Shell et la recherche de sélection ne servent pas
+            // pour les lignes qui seront ignorées par le dessin.
+            float visY = cy - scrollY;
+            if (listMode && (visY >= h || visY + listRowH <= bodyTop)) continue;
             const bool hovered  = i == hoverIcon;
             const bool selected = selectedPaths &&
                 std::find(selectedPaths->begin(), selectedPaths->end(),
@@ -1079,9 +1112,6 @@ bool RenderContext::DrawFence(const std::wstring& title,
             if (listMode) {
                 // ── List mode: small icon left, text right ──
                 // Apply scroll offset and clamp to the body area (below title bar).
-                float visY = cy - scrollY;
-                if (visY >= h || visY + cellH <= bodyTop) continue;
-
                 float clipTop = (std::max)(visY, bodyTop);
                 float clipH = cellH - (clipTop - visY);
                 if (clipH < cellH * 0.5f) continue;   // less than half visible → skip

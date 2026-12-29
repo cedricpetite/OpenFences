@@ -14,6 +14,9 @@
 #define WM_FENCE_NEW     (WM_APP + 103)   // create a fence (wParam = near HWND)
 #define WM_FENCE_RAISE   (WM_APP + 104)   // click in a fence: raise every fence
 
+inline constexpr int kMaxFenceDimension = 7680;
+inline constexpr int kMaxFencePixels = 33554432;
+
 struct FenceData {
     std::wstring id, title;
     int x, y, w, h;
@@ -324,8 +327,7 @@ private:
     // ── Folder mapping (source folder + change notification) ──
     std::wstring m_sourceFolder;
     bool m_refreshPending = false;
-    HANDLE m_changeHandle = INVALID_HANDLE_VALUE;
-    HANDLE m_changeThread = nullptr;
+    UINT_PTR m_sourceWatchId = 0;
     HANDLE m_stopEvent = nullptr;
     void StartSourceWatch();
     void StopSourceWatch();

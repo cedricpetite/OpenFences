@@ -1219,9 +1219,10 @@ int FluentMenu::Run(HWND owner, IContextMenu* cm, HMENU menu,
     if (!sess.Build(menu)) return -1;          // nothing to show → classic fallback
 
     bool shown = false;
-    auto* root = new MenuPopup();
+    auto root = std::make_unique<MenuPopup>();
     if (root->Create(&sess, &sess.model, 0, nullptr, -1, ptScreen)) {
-        sess.popups.push_back(root);
+        sess.popups.push_back(root.get());
+        root.release();
         shown = true;
         sess.RunLoop();
     }
