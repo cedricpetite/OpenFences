@@ -65,6 +65,15 @@ RenderContext::RenderContext(UINT w, UINT h) : m_width(w), m_height(h) {
     CreateDibDC();
 }
 
+bool FenceAppearance::SetOpacityPercent(int percent) {
+    const float panelOpacity = std::clamp(percent, kMinOpacityPercent, kMaxOpacityPercent) / 100.0f;
+    const float titleOpacity = (std::min)(1.0f, panelOpacity + 0.10f);
+    if (bg[3] == panelOpacity && title[3] == titleOpacity) return false;
+    bg[3] = panelOpacity;
+    title[3] = titleOpacity;
+    return true;
+}
+
 void RenderContext::ScaleAppearance() {
     // FenceAppearance defaults are designed at 96 DPI; grow them to physical
     // pixels so fences keep the same apparent size at any display scaling.
@@ -370,6 +379,9 @@ void RenderContext::RebuildStyles() {
     m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
     m_titleLayout.Release();
     m_titleLayoutText.clear();
+    m_iconRenameLayout.Release();
+    m_iconRenameBackground.Release();
+    m_iconRenameAccent.Release();
     m_borderGradBrush.Release(); m_topHiBrush.Release();
     m_marqueeFillBrush.Release(); m_marqueeEdgeBrush.Release();
     m_chevronBrush.Release(); m_chevronPlate.Release();
@@ -809,6 +821,108 @@ int RenderContext::TitleCaretFromX(const std::wstring& text, float x) {
     return best;
 }
 
+bool RenderContext::HitTestIconRename(float x, float y) const {
+    const auto& rect = m_iconRenameRect;
+    return m_iconRenameDrawn && x >= rect.left && x < rect.right &&
+        y >= rect.top && y < rect.bottom;
+}
+
+size_t RenderContext::IconRenameCaretFromX(float x) const {
+    if (!m_iconRenameDrawn) return m_iconRenameLayoutText.size();
+    BOOL trailing = FALSE, inside = FALSE;
+    DWRITE_HIT_TEST_METRICS hit = {};
+    if (FAILED(m_iconRenameLayout->HitTestPoint(x - m_iconRenameOrigin.x,
+            (m_iconRenameRect.top + m_iconRenameRect.bottom) * 0.5f - m_iconRenameOrigin.y,
+            &trailing, &inside, &hit)))
+        return 0;
+    return hit.textPosition + (trailing ? hit.length : 0);
+}
+
+void RenderContext::DrawIconRename(const FenceViewState& view, D2D1_RECT_F rect,
+                                  IDWriteTextFormat* format, bool centered) {
+    if (!m_dwFactory || !format || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    const auto& text = *view.iconRenameText;
+    const float width = rect.right - rect.left;
+    const float height = rect.bottom - rect.top;
+    if (!m_iconRenameLayout || text != m_iconRenameLayoutText ||
+        width != m_iconRenameLayout->GetMaxWidth() || height != m_iconRenameLayout->GetMaxHeight()) {
+        m_iconRenameLayout.Release();
+        if (FAILED(m_dwFactory->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
+                format, width, height, &m_iconRenameLayout)))
+            return;
+        m_iconRenameLayoutText = text;
+        // L'édition garde le texte complet : le défilement suit le curseur.
+        const DWRITE_TRIMMING noTrim = {};
+        m_iconRenameLayout->SetTrimming(&noTrim, nullptr);
+        m_iconRenameLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        m_iconRenameLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    auto& layout = *m_iconRenameLayout.p;
+    DWRITE_TEXT_METRICS metrics = {};
+    layout.GetMetrics(&metrics);
+
+    float caretX = 0, caretY = 0;
+    DWRITE_HIT_TEST_METRICS caret = {};
+    const bool end = view.renameCaret == text.size();
+    if (!text.empty())
+        layout.HitTestTextPosition(static_cast<UINT32>(end ? view.renameCaret - 1 : view.renameCaret),
+                                   end, &caretX, &caretY, &caret);
+    const float maxScroll = (std::max)(0.0f, metrics.widthIncludingTrailingWhitespace - width + 2.0f);
+    if (caretX < m_iconRenameScroll) m_iconRenameScroll = caretX;
+    if (caretX > m_iconRenameScroll + width - 2.0f)
+        m_iconRenameScroll = caretX - width + 2.0f;
+    m_iconRenameScroll = std::clamp(m_iconRenameScroll, 0.0f, maxScroll);
+    const float inset = centered && maxScroll == 0 ? (width - metrics.width) * 0.5f : 0;
+    m_iconRenameOrigin = {rect.left + inset - m_iconRenameScroll, rect.top};
+    m_iconRenameRect = rect;
+    m_iconRenameDrawn = true;
+
+    auto& ctx = *m_d2dTarget.p;
+    D2D1_ROUNDED_RECT box{{rect.left - 2.0f, rect.top, rect.right + 2.0f, rect.bottom},
+                          m_app.r * 0.25f, m_app.r * 0.25f};
+    auto& bg = m_iconRenameBackground;
+    auto& accent = m_iconRenameAccent;
+    if (!bg)
+        ctx.CreateSolidColorBrush(IsLightTheme() ? D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.96f)
+                                               : D2D1::ColorF(0.11f, 0.12f, 0.15f, 0.96f), &bg);
+    if (!accent)
+        ctx.CreateSolidColorBrush(D2D1::ColorF(m_app.accent[0], m_app.accent[1], m_app.accent[2], 0.9f),
+                                  &accent);
+    if (bg) ctx.FillRoundedRectangle(box, bg.p);
+    if (accent) {
+        accent->SetOpacity(1);
+        ctx.DrawRoundedRectangle(box, accent.p, 1.0f);
+    }
+    ctx.PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    if (view.renameCaret != view.renameAnchor && accent) {
+        accent->SetOpacity(0.42f);
+        const auto start = static_cast<UINT32>((std::min)(view.renameCaret, view.renameAnchor));
+        const auto length = static_cast<UINT32>((std::max)(view.renameCaret, view.renameAnchor) - start);
+        UINT32 count = 0;
+        layout.HitTestTextRange(start, length, m_iconRenameOrigin.x, m_iconRenameOrigin.y, nullptr, 0, &count);
+        if (count > 0) {
+            m_iconRenameHighlights.resize(count);
+            if (SUCCEEDED(layout.HitTestTextRange(start, length, m_iconRenameOrigin.x, m_iconRenameOrigin.y,
+                                                    m_iconRenameHighlights.data(), count, &count))) {
+                for (const auto& range : m_iconRenameHighlights)
+                    ctx.FillRectangle({range.left, range.top, range.left + range.width,
+                                       range.top + range.height}, accent.p);
+            }
+        }
+    }
+    if (m_textBrush) {
+        ctx.DrawTextLayout(m_iconRenameOrigin, &layout, m_textBrush.p, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        if (view.renameCaretVisible && view.renameCaret == view.renameAnchor) {
+            const float x = m_iconRenameOrigin.x + caretX;
+            const float y = rect.top + caretY;
+            ctx.FillRectangle({x, y + 1.0f, x + 1.5f,
+                               (std::min)(rect.bottom, y + (caret.height > 0 ? caret.height : height))},
+                              m_textBrush.p);
+        }
+    }
+    ctx.PopAxisAlignedClip();
+}
+
 bool RenderContext::DrawFence(const std::wstring& title,
                                const std::vector<IconEntry>& icons,
                                bool renaming, bool dragOver, bool collapsed,
@@ -819,6 +933,8 @@ bool RenderContext::DrawFence(const std::wstring& title,
                                bool chevronHover, bool chevronDown,
                                float scrollY,
                                const FenceViewState* view) {
+    m_iconRenameDrawn = false;
+    if (!view || view->renameIcon < 0) m_iconRenameScroll = 0;
     if (!m_d2dTarget) return false;
     float w = (float)m_width, h = (float)m_height;
     float r = m_app.r, th = m_app.titleH;
@@ -1159,42 +1275,9 @@ bool RenderContext::DrawFence(const std::wstring& title,
                 auto* listFmt = m_listFormat.p ? m_listFormat.p : m_iconFormat.p;
                 auto* textBrush = selected ? m_textBrush.p : m_iconTextBrush.p;
                 if (renamingThis) {
-                    D2D1_ROUNDED_RECT box{{tx - 2.0f, clipTop + 1.0f,
-                                           cx + cellW - 2.0f, clipTop + clipH - 1.0f},
-                                          cellR * 0.5f, cellR * 0.5f};
-                    CComPtr<ID2D1SolidColorBrush> bgB, bdB;
-                    ctx.CreateSolidColorBrush(IsLightTheme()
-                        ? D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.96f)
-                        : D2D1::ColorF(0.11f, 0.12f, 0.15f, 0.96f), &bgB);
-                    ctx.CreateSolidColorBrush(D2D1::ColorF(
-                        m_app.accent[0], m_app.accent[1], m_app.accent[2], 0.9f), &bdB);
-                    if (bgB) ctx.FillRoundedRectangle(box, bgB.p);
-                    if (bdB) ctx.DrawRoundedRectangle(box, bdB.p, 1.0f);
-                    ctx.DrawText(view->iconRenameText->c_str(),
-                        (UINT32)view->iconRenameText->size(),
-                        listFmt, textRect, m_textBrush.p,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
-                    if (view->renameCaret >= 0) {
-                        std::wstring prefix = view->iconRenameText->substr(
-                            0, (std::min)((size_t)view->renameCaret, view->iconRenameText->size()));
-                        CComPtr<IDWriteTextLayout> pl;
-                        float pw = 0.0f;
-                        if (SUCCEEDED(m_dwFactory->CreateTextLayout(
-                                prefix.c_str(), (UINT32)prefix.size(), listFmt,
-                                cellW - listIconSz - 8.0f, cellH, &pl)) && pl) {
-                            DWRITE_TEXT_METRICS tm = {};
-                            pl->GetMetrics(&tm);
-                            pw = tm.width;
-                        }
-                        CComPtr<ID2D1SolidColorBrush> cb;
-                        ctx.CreateSolidColorBrush(D2D1::ColorF(
-                            IsLightTheme() ? 0.0f : 1.0f,
-                            IsLightTheme() ? 0.0f : 1.0f,
-                            IsLightTheme() ? 0.0f : 1.0f, 0.85f), &cb);
-                        if (cb) ctx.FillRectangle(D2D1_RECT_F{
-                            tx + pw, clipTop + 2.0f, tx + pw + 1.5f,
-                            clipTop + clipH - 2.0f}, cb.p);
-                    }
+                    textRect.top += 1.0f;
+                    textRect.bottom = (std::min)(h, textRect.bottom) - 1.0f;
+                    DrawIconRename(*view, textRect, listFmt, false);
                 } else if (dragged) {
                     CComPtr<ID2D1SolidColorBrush> faded;
                     ctx.CreateSolidColorBrush(D2D1::ColorF(
@@ -1246,58 +1329,10 @@ bool RenderContext::DrawFence(const std::wstring& title,
 
                 D2D1_RECT_F textRect{cx, cy + iconSz + 4.0f, cx + cellW, cy + cellH};
                 if (renamingThis) {
-                    // Explorer-style rename edit box: opaque backing + accent
-                    // ring, sized to the live text.
-                    float textW = 0.0f, textH = cellH - (iconSz + 4.0f);
-                    CComPtr<IDWriteTextLayout> layout;
-                    if (SUCCEEDED(m_dwFactory->CreateTextLayout(
-                            view->iconRenameText->c_str(),
-                            (UINT32)view->iconRenameText->size(),
-                            m_iconFormat.p, cellW, cellH, &layout)) && layout) {
-                        DWRITE_TEXT_METRICS tm = {};
-                        layout->GetMetrics(&tm);
-                        textW = tm.width; textH = tm.height;
-                    }
-                    float bx = cx + (cellW - textW) * 0.5f;
-                    D2D1_ROUNDED_RECT box{{bx - 3.0f, textRect.top - 1.0f,
-                                           bx + textW + 3.0f, textRect.top + textH + 1.5f},
-                                          cellR * 0.5f, cellR * 0.5f};
-                    CComPtr<ID2D1SolidColorBrush> bgB, bdB;
-                    ctx.CreateSolidColorBrush(IsLightTheme()
-                        ? D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.96f)
-                        : D2D1::ColorF(0.11f, 0.12f, 0.15f, 0.96f), &bgB);
-                    ctx.CreateSolidColorBrush(D2D1::ColorF(
-                        m_app.accent[0], m_app.accent[1], m_app.accent[2], 0.9f), &bdB);
-                    if (bgB) ctx.FillRoundedRectangle(box, bgB.p);
-                    if (bdB) ctx.DrawRoundedRectangle(box, bdB.p, 1.0f);
-                    ctx.DrawText(view->iconRenameText->c_str(),
-                        (UINT32)view->iconRenameText->size(),
-                        m_iconFormat.p, textRect, m_textBrush.p,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
-                    if (view->renameCaret >= 0) {
-                        // The label format centers the text in the full cell
-                        // width; the caret lands right after the typed prefix.
-                        std::wstring prefix = view->iconRenameText->substr(
-                            0, (std::min)((size_t)view->renameCaret, view->iconRenameText->size()));
-                        CComPtr<IDWriteTextLayout> pl;
-                        float pw = 0.0f;
-                        if (SUCCEEDED(m_dwFactory->CreateTextLayout(
-                                prefix.c_str(), (UINT32)prefix.size(),
-                                m_iconFormat.p, cellW, cellH, &pl)) && pl) {
-                            DWRITE_TEXT_METRICS tm = {};
-                            pl->GetMetrics(&tm);
-                            pw = tm.width;
-                        }
-                        float caretX = cx + (cellW - textW) * 0.5f + pw;
-                        CComPtr<ID2D1SolidColorBrush> cb;
-                        ctx.CreateSolidColorBrush(D2D1::ColorF(
-                            IsLightTheme() ? 0.0f : 1.0f,
-                            IsLightTheme() ? 0.0f : 1.0f,
-                            IsLightTheme() ? 0.0f : 1.0f, 0.85f), &cb);
-                        if (cb) ctx.FillRectangle(D2D1_RECT_F{
-                            caretX, textRect.top + 1.0f, caretX + 1.5f,
-                            textRect.top + textH + 1.0f}, cb.p);
-                    }
+                    textRect.left += 2.0f;
+                    textRect.right -= 2.0f;
+                    textRect.bottom = (std::min)(h, textRect.bottom);
+                    DrawIconRename(*view, textRect, m_iconFormat.p, true);
                 } else if (dragged) {
                     CComPtr<ID2D1SolidColorBrush> faded;
                     ctx.CreateSolidColorBrush(D2D1::ColorF(
@@ -1440,6 +1475,9 @@ bool RenderContext::Resize(UINT w, UINT h) {
     m_titleSelBrush.Release(); m_titleSelTextBrush.Release();
     m_titleLayout.Release();
     m_titleLayoutText.clear();
+    m_iconRenameLayout.Release();
+    m_iconRenameBackground.Release();
+    m_iconRenameAccent.Release();
     m_borderGradBrush.Release(); m_topHiBrush.Release();
     m_marqueeFillBrush.Release(); m_marqueeEdgeBrush.Release();
     m_chevronBrush.Release(); m_chevronPlate.Release();

@@ -266,11 +266,27 @@ static void SyncTheme(bool force) {
     int effective = EffectiveTheme();
     if (!force && effective == Config::AppliedTheme()) return;
     for (auto& f : g_fences) {
-        ApplyPalette(f->GetRender().Appearance(), effective == 1);
+        auto& appearance = f->GetRender().Appearance();
+        const float bgOpacity = appearance.bg[3];
+        const float titleOpacity = appearance.title[3];
+        ApplyPalette(appearance, effective == 1);
+        appearance.bg[3] = bgOpacity;
+        appearance.title[3] = titleOpacity;
         f->GetRender().RebuildStyles();
         f->Redraw();
     }
     Config::SetAppliedTheme(effective);
+}
+
+static const FenceAppearance* SharedFenceOpacity() {
+    if (g_fences.empty()) return nullptr;
+    const auto& first = g_fences.front()->GetRender().Appearance();
+    for (const auto& fence : g_fences) {
+        const auto& appearance = fence->GetRender().Appearance();
+        if (appearance.bg[3] != first.bg[3] || appearance.title[3] != first.title[3])
+            return nullptr;
+    }
+    return &first;
 }
 
 // One place for fence creation (tray menu and a fence's own context menu):
@@ -285,7 +301,12 @@ static void CreateFence(int x, int y) {
     if (!f->Hwnd()) return;
     // The ctor starts from the dark defaults; give the new zone the palette
     // currently in force so it matches its neighbours immediately.
-    ApplyPalette(f->GetRender().Appearance(), EffectiveTheme() == 1);
+    auto& appearance = f->GetRender().Appearance();
+    ApplyPalette(appearance, EffectiveTheme() == 1);
+    if (const auto* shared = SharedFenceOpacity()) {
+        appearance.bg[3] = shared->bg[3];
+        appearance.title[3] = shared->title[3];
+    }
     f->GetRender().RebuildStyles();
     f->Redraw();
     if (g_floating) {
@@ -407,6 +428,11 @@ static void ShowAboutDialog(HWND owner) {
     MessageBoxW(owner, plain.c_str(), L"À propos d'openFences", MB_OK | MB_ICONINFORMATION);
 }
 
+static constexpr int kOpacityCommandFirst = 140;
+static constexpr int kOpacityStep = 10;
+static constexpr int kOpacityCommandLast = kOpacityCommandFirst +
+    (FenceAppearance::kMaxOpacityPercent - FenceAppearance::kMinOpacityPercent) / kOpacityStep;
+
 void ShowTrayMenu(HWND hwnd, POINT pt) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 100, L"Nouvelle zone");
@@ -449,14 +475,30 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         132, L"Automatique (suit Windows)");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)themeMenu, L"Thème");
 
+    if (HMENU opacityMenu = CreatePopupMenu()) {
+        const auto* shared = SharedFenceOpacity();
+        const int current = shared ? shared->OpacityPercent() : -1;
+        for (int id = kOpacityCommandFirst; id <= kOpacityCommandLast; ++id) {
+            const int percent = FenceAppearance::kMinOpacityPercent + (id - kOpacityCommandFirst) * kOpacityStep;
+            const std::wstring label = std::to_wstring(percent) + L" %";
+            AppendMenuW(opacityMenu, MF_STRING | (percent == current ? MF_CHECKED : 0), id, label.c_str());
+        }
+        std::wstring label = L"Opacité globale";
+        if (shared) label += L" (" + std::to_wstring(current) + L" %)";
+        else if (!g_fences.empty()) label += L" (variable)";
+        const UINT flags = MF_POPUP | (g_fences.empty() ? MF_GRAYED : 0);
+        if (!AppendMenuW(menu, flags, (UINT_PTR)opacityMenu, label.c_str()))
+            DestroyMenu(opacityMenu);
+    }
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 105, L"À propos d'openFences");
     AppendMenuW(menu, MF_STRING, 102, L"Quitter");
 
     // Fluent glyph icons, by menu position (0 New Fence, 1 Hide/Show All
     // Fences, 2 Keep On Top, 3 Hide/Show Desktop Icons, 4 separator,
-    // 5 Start with Windows, 6 Alignment Grid, 7 Theme, 8 separator,
-    // 9 About, 10 Exit).
+    // 5 Start with Windows, 6 Alignment Grid, 7 Theme, 8 Opacity (if available).
+    // Les deux dernières commandes suivent les sous-menus disponibles.
     // The set owns the HBITMAPs until the menu interaction below has fully
     // returned (MIIM_BITMAP is by reference).
     GlyphBitmapSet glyphs;
@@ -474,8 +516,11 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         icon(1, g_allHidden ? MenuGlyph::Eye : MenuGlyph::EyeOff);
         icon(3, MenuGlyph::Grid);
         icon(5, MenuGlyph::Rocket);
-        icon(9, MenuGlyph::Info);
-        icon(10, MenuGlyph::Power);
+        const int count = GetMenuItemCount(menu);
+        if (count >= 2) {
+            icon(count - 2, MenuGlyph::Info);
+            icon(count - 1, MenuGlyph::Power);
+        }
     }
 
     SetForegroundWindow(hwnd);
@@ -514,6 +559,18 @@ void ShowTrayMenu(HWND hwnd, POINT pt) {
         int before = Config::Theme();
         Config::SetTheme(choice);
         if (choice != before) SyncTheme(true);
+    } else if (cmd >= kOpacityCommandFirst && cmd <= kOpacityCommandLast) {
+        const int percent = FenceAppearance::kMinOpacityPercent +
+            (cmd - kOpacityCommandFirst) * kOpacityStep;
+        bool changed = false;
+        for (auto& f : g_fences) {
+            if (!f->GetRender().Appearance().SetOpacityPercent(percent)) continue;
+            changed = true;
+            if (!f->Hwnd() || !IsWindow(f->Hwnd())) continue;
+            f->GetRender().RebuildStyles();
+            f->Redraw();
+        }
+        if (changed) Config::MarkDirty();
     } else if (cmd == 105) {
         ShowAboutDialog(hwnd);
     } else if (cmd == 102) {

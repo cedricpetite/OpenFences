@@ -96,6 +96,12 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   l'insertion, Retour arrière, Suppr, les flèches, Début et Fin fonctionnent à
   cet index. Cliquer dans la zone en cours de renommage ne la fait pas quitter
   ni ne déclenche son passage au premier plan.
+  Pendant le renommage d’une entrée, cliquez pour placer le curseur ou
+  glissez pour sélectionner du texte. `Ctrl+A/C/X/V` agit sur le texte du nom ;
+  hors renommage, `Ctrl+C/X/V` conserve son rôle entre zones.
+- **Source introuvable** : si une entrée d’une zone normale ne peut plus être
+  ouverte parce que sa source a disparu, **Localiser…** permet de choisir
+  un nouveau raccourci ou un programme sans changer le nom ni la position.
 - **Raccourci global** `Ctrl+Maj+H` : masquer/afficher les icônes du bureau.
 
 ### 🔄 Bureau et premier plan
@@ -139,6 +145,8 @@ visibles avec `Win+D`** et ne perturbent pas le comportement normal du bureau.
   - Grille d'alignement : désactivée, petite (10 px), moyenne (20 px) ou
     grande (40 px)
   - Thème : sombre, clair ou automatique (suit Windows)
+  - Opacité globale : fixe la même opacité, de 20 à 100 %, dans le panneau
+    d’apparence de toutes les zones. Le menu indique si leurs valeurs diffèrent.
   - À propos d'openFences : version, lien du dépôt GitHub
   - Quitter
 

@@ -33,6 +33,11 @@ struct ComInit {
 int QueryDesktopIconSizePx();
 
 struct FenceAppearance {
+    static constexpr int kMinOpacityPercent = 20;
+    static constexpr int kMaxOpacityPercent = 100;
+    int OpacityPercent() const { return static_cast<int>(bg[3] * 100.0f + 0.5f); }
+    bool SetOpacityPercent(int percent);
+
     // Alpha values are tuned for the frosted-glass backdrop: a lower alpha
     // lets the blurred desktop snapshot show through the panel tint.
     float bg[4]      = {0.08f, 0.08f, 0.10f, 0.55f};
@@ -78,12 +83,12 @@ struct FenceViewState {
     const std::wstring* searchText = nullptr;   // null = no search box
     bool caretOn = false;
     bool loading = false;
-    // In-place icon rename: the index of the icon being renamed and its live
-    // text. Its label is replaced by an Explorer-style edit box; renameCaret
-    // is the insertion offset inside iconRenameText (-1 = caret hidden).
+    // L'extension affichée reste en dehors de la sélection du nom.
     int renameIcon = -1;
     const std::wstring* iconRenameText = nullptr;
-    int renameCaret = -1;
+    size_t renameCaret = 0;
+    size_t renameAnchor = 0;
+    bool renameCaretVisible = false;
     // Titre de zone : tout le texte est sélectionné pendant le renommage.
     bool titleSelectAll = false;
     int titleCaret = -1;             // index d'insertion, ou -1 si masqué
@@ -159,6 +164,8 @@ public:
     // proche d'un clic. La mise en page DirectWrite est partagée avec le rendu.
     float TitleCaretX(const std::wstring& text, size_t caret);
     int TitleCaretFromX(const std::wstring& text, float x);
+    bool HitTestIconRename(float x, float y) const;
+    size_t IconRenameCaretFromX(float x) const;
 
 private:
     bool CreateBrushes();
@@ -171,6 +178,16 @@ private:
     IDWriteTextLayout* EnsureTitleLayout(const std::wstring& text);
     float TitleCaretXFromLayout(IDWriteTextLayout* layout, const std::wstring& text,
                                 size_t caret) const;
+    void DrawIconRename(const FenceViewState& view, D2D1_RECT_F rect,
+                        IDWriteTextFormat* format, bool centered);
+    CComPtr<IDWriteTextLayout> m_iconRenameLayout;
+    std::wstring m_iconRenameLayoutText;
+    std::vector<DWRITE_HIT_TEST_METRICS> m_iconRenameHighlights;
+    CComPtr<ID2D1SolidColorBrush> m_iconRenameBackground, m_iconRenameAccent;
+    D2D1_RECT_F m_iconRenameRect = {};
+    D2D1_POINT_2F m_iconRenameOrigin = {};
+    float m_iconRenameScroll = 0;
+    bool m_iconRenameDrawn = false;
     void ScaleAppearance();   // grow 96-DPI design metrics to physical pixels
     ID2D1Bitmap* LoadFileIcon(const std::wstring& filePath);
     // Extract one glyph from a shell image list. Returns null when the list

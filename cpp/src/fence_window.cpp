@@ -718,7 +718,9 @@ void FenceWindow::Redraw() {
         iconRenameDisplay = m_iconRenameBuf + m_iconRenameExt;
         view.renameIcon = m_renameIcon;
         view.iconRenameText = &iconRenameDisplay;
-        view.renameCaret = m_cursorVisible ? (int)m_iconRenameCaret : -1;
+        view.renameCaret = m_iconRenameCaret;
+        view.renameAnchor = m_iconRenameAnchor;
+        view.renameCaretVisible = m_cursorVisible;
     }
     m_render->DrawFence(displayTitle, m_icons, m_renaming, m_dragOver, m_collapsed,
                         m_collapsed ? -1 : m_hoverIcon,
@@ -997,8 +999,147 @@ void FenceWindow::OpenSelection() {
         if (IsPathSelected(e.path)) paths.push_back(e.path);
     if (paths.empty() && m_hoverIcon >= 0 && m_hoverIcon < (int)m_icons.size())
         paths.push_back(m_icons[m_hoverIcon].path);
-    for (const auto& p : paths)
-        ShellExecuteW(m_hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOW);
+    NestedOperationGuard nestedGuard;
+    for (const auto& p : paths) OpenIcon(p);
+}
+
+static bool IsMissingSourceError(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+static bool HasMissingShortcutTarget(const std::wstring& path) {
+    if (_wcsicmp(PathFindExtensionW(path.c_str()), L".lnk") != 0) return false;
+    CComPtr<IShellLinkW> link;
+    if (FAILED(link.CoCreateInstance(CLSID_ShellLink))) return false;
+    CComQIPtr<IPersistFile> file(link);
+    if (!file || FAILED(file->Load(path.c_str(), STGM_READ))) return false;
+    wchar_t target[MAX_PATH] = {};
+    if (link->GetPath(target, _countof(target), nullptr, 0) != S_OK ||
+        !target[0] || PathIsRelativeW(target))
+        return false;
+    return GetFileAttributesW(target) == INVALID_FILE_ATTRIBUTES && IsMissingSourceError(GetLastError());
+}
+
+static bool ConfirmLocateSource(HWND owner, const std::wstring& name, const std::wstring& path) {
+    const std::wstring detail = name + L"\n\n" + path +
+        L"\n\nChoisissez le raccourci ou le programme à utiliser à la place.";
+    const TASKDIALOG_BUTTON locate{IDYES, L"Localiser…"};
+    TASKDIALOGCONFIG dialog{sizeof(dialog)};
+    dialog.hwndParent = owner;
+    dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    dialog.nDefaultButton = IDCANCEL;
+    dialog.pszWindowTitle = L"openFences";
+    dialog.pszMainInstruction = L"Source introuvable";
+    dialog.pszMainIcon = TD_WARNING_ICON;
+    dialog.pszContent = detail.c_str();
+    dialog.cButtons = 1;
+    dialog.pButtons = &locate;
+    int button = IDCANCEL;
+    if (SUCCEEDED(TaskDialogIndirect(&dialog, &button, nullptr, nullptr)))
+        return button == IDYES;
+    return MessageBoxW(owner, (detail + L"\n\nLocaliser la source ?").c_str(),
+                       L"Source introuvable", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+}
+
+static HRESULT PickIconSource(HWND owner, std::wstring& path) {
+    CComPtr<IFileOpenDialog> dialog;
+    HRESULT hr = dialog.CoCreateInstance(CLSID_FileOpenDialog);
+    if (FAILED(hr)) return hr;
+    // Conserver les arguments et le dossier de travail d'un raccourci choisi.
+    FILEOPENDIALOGOPTIONS options = 0;
+    hr = dialog->GetOptions(&options);
+    if (SUCCEEDED(hr))
+        hr = dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                                FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR);
+    if (FAILED(hr)) return hr;
+    const COMDLG_FILTERSPEC types[] = {
+        {L"Raccourcis et programmes", L"*.lnk;*.exe;*.url;*.appref-ms"},
+        {L"Tous les fichiers", L"*.*"},
+    };
+    dialog->SetFileTypes(_countof(types), types);
+    dialog->SetTitle(L"Localiser la source de l’entrée");
+    hr = dialog->Show(owner);
+    if (FAILED(hr)) return hr;
+    CComPtr<IShellItem> item;
+    hr = dialog->GetResult(&item);
+    if (FAILED(hr)) return hr;
+    CComHeapPtr<wchar_t> selected;
+    hr = item->GetDisplayName(SIGDN_FILESYSPATH, &selected);
+    if (SUCCEEDED(hr) && selected.m_pData) path = selected.m_pData;
+    return hr;
+}
+
+bool FenceWindow::ReplaceIconSource(const std::wstring& oldPath, const std::wstring& newPath) {
+    if (IsMapped() || newPath.empty()) return false;
+    auto old = std::find_if(m_icons.begin(), m_icons.end(), [&](const IconEntry& icon) {
+        return lstrcmpiW(icon.path.c_str(), oldPath.c_str()) == 0;
+    });
+    if (old == m_icons.end()) return false;
+    if (lstrcmpiW(oldPath.c_str(), newPath.c_str()) == 0) return true;
+    if (std::any_of(m_icons.begin(), m_icons.end(), [&](const IconEntry& icon) {
+            return lstrcmpiW(icon.path.c_str(), newPath.c_str()) == 0;
+        }))
+        return false;
+
+    WIN32_FILE_ATTRIBUTE_DATA attrs = {};
+    if (!GetFileAttributesExW(newPath.c_str(), GetFileExInfoStandard, &attrs)) return false;
+    auto undo = CaptureUndo({m_hwnd});
+    old->path = newPath;
+    old->isDir = (attrs.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    old->size = (static_cast<ULONGLONG>(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+    old->lastWrite = attrs.ftLastWriteTime;
+    old->ext = PathFindExtensionW(newPath.c_str());
+    for (auto& path : m_selectedPaths)
+        if (lstrcmpiW(path.c_str(), oldPath.c_str()) == 0) path = newPath;
+    if (lstrcmpiW(m_selAnchorPath.c_str(), oldPath.c_str()) == 0) m_selAnchorPath = newPath;
+    m_render->RetainFileIcons(m_icons);
+    CommitUndo(L"Localiser la source", std::move(undo));
+    Config::MarkDirty();
+    Redraw();
+    return true;
+}
+
+void FenceWindow::OpenIcon(std::wstring path) {
+    if (path.empty() || !m_hwnd || !IsWindow(m_hwnd)) return;
+    NestedOperationGuard nestedGuard;
+    SHELLEXECUTEINFOW launch{sizeof(launch)};
+    launch.fMask = SEE_MASK_FLAG_NO_UI;
+    launch.hwnd = m_hwnd;
+    launch.lpVerb = L"open";
+    launch.lpFile = path.c_str();
+    launch.nShow = SW_SHOW;
+    if (ShellExecuteExW(&launch)) return;
+
+    DWORD error = GetLastError();
+    // Pour un .lnk dont la cible manque, le Shell peut renvoyer « annulé ».
+    // Un refus UAC ou une cible virtuelle ne suffit pas à déclarer le lien cassé.
+    const bool missing = IsMissingSourceError(error) ||
+        (!IsMapped() && error == ERROR_CANCELLED && HasMissingShortcutTarget(path));
+    if (!IsMapped() && missing) {
+        auto entry = std::find_if(m_icons.begin(), m_icons.end(), [&](const IconEntry& icon) {
+            return lstrcmpiW(icon.path.c_str(), path.c_str()) == 0;
+        });
+        if (entry == m_icons.end()) return;
+        if (!ConfirmLocateSource(m_hwnd, entry->name, path) || !IsWindow(m_hwnd)) return;
+
+        std::wstring replacement;
+        HRESULT result = PickIconSource(m_hwnd, replacement);
+        if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED) || !IsWindow(m_hwnd)) return;
+        if (FAILED(result)) {
+            MessageBoxW(m_hwnd, L"Impossible de sélectionner une source.", L"openFences", MB_OK | MB_ICONERROR);
+        } else if (!ReplaceIconSource(path, replacement)) {
+            MessageBoxW(m_hwnd, L"La source est inaccessible ou déjà utilisée dans cette zone.",
+                        L"openFences", MB_OK | MB_ICONWARNING);
+        }
+        return;
+    }
+
+    if (error == ERROR_CANCELLED) return;
+    wchar_t systemMessage[512] = {};
+    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                   error, 0, systemMessage, _countof(systemMessage), nullptr);
+    std::wstring detail = L"Impossible d’ouvrir :\n" + path + L"\n\n" + systemMessage;
+    MessageBoxW(m_hwnd, detail.c_str(), L"openFences", MB_OK | MB_ICONWARNING);
 }
 
 void FenceWindow::ClampIconPos(float& x, float& y) const {
@@ -2222,7 +2363,8 @@ void FenceWindow::EnterIconRename(int idx) {
     m_iconRenameExt = m_icons[idx].isDir ? L"" : PathFindExtensionW(full.c_str());
     m_iconRenameBuf = full.substr(0, full.size() - m_iconRenameExt.size());
     m_iconRenameCaret = m_iconRenameBuf.size();
-    m_iconRenamePristine = true;
+    m_iconRenameAnchor = 0;
+    ScrollIconIntoView(idx);
     m_cursorVisible = true;
     if (!m_cursorTimer) m_cursorTimer = SetTimer(m_hwnd, 1, 530, nullptr);
     // Same focus trick as the title rename: a desktop child can only hold
@@ -2231,10 +2373,73 @@ void FenceWindow::EnterIconRename(int idx) {
     Redraw();
 }
 
+namespace {
+struct TextClipboard {
+    explicit TextClipboard(HWND window) : open(OpenClipboard(window) != FALSE) {}
+    ~TextClipboard() { if (open) CloseClipboard(); }
+    const bool open;
+};
+
+bool CopyRenameText(HWND window, std::wstring_view text) {
+    const size_t bytes = text.size() * sizeof(wchar_t);
+    HGLOBAL data = GlobalAlloc(GHND, bytes + sizeof(wchar_t));
+    if (!data) return false;
+    void* buffer = GlobalLock(data);
+    if (buffer) {
+        memcpy(buffer, text.data(), bytes);
+        GlobalUnlock(data);
+        TextClipboard clipboard(window);
+        if (clipboard.open && EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data))
+            return true;
+    }
+    GlobalFree(data);
+    return false;
+}
+
+std::wstring PasteRenameText(HWND window) {
+    TextClipboard clipboard(window);
+    if (!clipboard.open) return {};
+    HGLOBAL data = GetClipboardData(CF_UNICODETEXT);
+    if (!data) return {};
+    const auto* buffer = static_cast<const wchar_t*>(GlobalLock(data));
+    if (!buffer) return {};
+    const auto size = GlobalSize(data) / sizeof(wchar_t);
+    std::wstring text;
+    for (size_t i = 0; i < size && buffer[i]; ++i) {
+        if (buffer[i] >= L' ' && buffer[i] != L'\x7f') text.push_back(buffer[i]);
+    }
+    GlobalUnlock(data);
+    return text;
+}
+
+size_t StepRenameCaret(std::wstring_view text, size_t caret, bool right) {
+    if (right) {
+        if (caret < text.size() && IS_HIGH_SURROGATE(text[caret]) &&
+            caret + 1 < text.size() && IS_LOW_SURROGATE(text[caret + 1]))
+            return caret + 2;
+        return (std::min)(caret + 1, text.size());
+    }
+    if (caret >= 2 && IS_LOW_SURROGATE(text[caret - 1]) && IS_HIGH_SURROGATE(text[caret - 2]))
+        return caret - 2;
+    return caret > 0 ? caret - 1 : 0;
+}
+} // namespace
+
+void FenceWindow::ReplaceIconRenameSelection(std::wstring_view replacement) {
+    const size_t start = (std::min)(m_iconRenameCaret, m_iconRenameAnchor);
+    const size_t end = (std::max)(m_iconRenameCaret, m_iconRenameAnchor);
+    m_iconRenameBuf.replace(start, end - start, replacement);
+    m_iconRenameCaret = m_iconRenameAnchor = start + replacement.size();
+}
+
 void FenceWindow::ExitIconRename(bool commit) {
     if (m_renameIcon < 0) return;
     int idx = m_renameIcon;
     m_renameIcon = -1;
+    if (m_iconRenameSelecting) {
+        m_iconRenameSelecting = false;
+        if (GetCapture() == m_hwnd) ReleaseCapture();
+    }
     if (commit && idx < (int)m_icons.size()) {
         // Explorer only keeps the old extension when the typed name has none
         // of its own: renaming "a.png" to "b.jpeg" must not yield
@@ -2410,8 +2615,8 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
                                 const std::wstring& displayName, int selCount,
                                 bool fileDeleteAllowed, POINT ptScreen,
                                 bool& invoked, bool& removeChosen,
-                                bool& renameChosen, bool& deleteChosen) {
-    invoked = removeChosen = renameChosen = deleteChosen = false;
+                                bool& renameChosen, bool& deleteChosen, bool& openChosen) {
+    invoked = removeChosen = renameChosen = deleteChosen = openChosen = false;
 
     CComPtr<IContextMenu> spCM;
     if (FAILED(CreateShellContextMenu(path, &spCM)) || !spCM) return false;
@@ -2501,6 +2706,13 @@ static bool RunShellContextMenu(HWND hwnd, const std::wstring& path,
         return true;
     }
     if (idCmd >= 1 && idCmd <= 0x7FFF) {
+        char verb[64] = {};
+        if (!fileDeleteAllowed &&
+            SUCCEEDED(spCM->GetCommandString(idCmd - 1, GCS_VERBA, nullptr, verb, sizeof(verb))) &&
+            _stricmp(verb, "open") == 0) {
+            openChosen = true;
+            return true;
+        }
         CMINVOKECOMMANDINFO ici = {};
         ici.cbSize = sizeof(ici);
         ici.hwnd = hwnd;
@@ -2591,10 +2803,16 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // cursor position: during a resize drag the pointer can leave the
         // edge zone, and we still want the sizing shape in that case.
         if (self) {
+            POINT p = {};
+            GetCursorPos(&p);
+            ScreenToClient(hwnd, &p);
+            if (self->m_renameIcon >= 0 && self->m_render->HitTestIconRename((float)p.x, (float)p.y)) {
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return TRUE;
+            }
             int ht = self->m_resizeMask
                 ? self->m_resizeHT
-                : [&] { POINT p; GetCursorPos(&p); ScreenToClient(hwnd, &p);
-                        return EdgeHit(hwnd, self->m_collapsed, self->m_autoHeight, p.x, p.y); }();
+                : EdgeHit(hwnd, self->m_collapsed, self->m_autoHeight, p.x, p.y);
             SetCursor(LoadCursorW(nullptr, CursorForHT(ht)));
             return TRUE;
         }
@@ -2749,6 +2967,16 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // drag path below reorders m_icons, which would leave m_renameIcon
         // pointing at a different entry.
         if (self->m_renameIcon >= 0) {
+            if (self->m_render->HitTestIconRename((float)mx, (float)my)) {
+                self->m_iconRenameCaret = (std::min)(self->m_iconRenameBuf.size(),
+                    self->m_render->IconRenameCaretFromX((float)mx));
+                if (!(wp & MK_SHIFT)) self->m_iconRenameAnchor = self->m_iconRenameCaret;
+                SetCapture(hwnd);
+                self->m_iconRenameSelecting = GetCapture() == hwnd;
+                self->m_cursorVisible = true;
+                self->Redraw();
+                return 0;
+            }
             if (self->HitTestIcon(mx, my) == self->m_renameIcon) return 0;
             self->ExitIconRename(true);
         }
@@ -2862,6 +3090,18 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_MOUSEMOVE: {
+        if (self && self->m_renameIcon >= 0 &&
+            (self->m_iconRenameSelecting ||
+             self->m_render->HitTestIconRename((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp)))) {
+            SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+            if (self->m_iconRenameSelecting) {
+                self->m_iconRenameCaret = (std::min)(self->m_iconRenameBuf.size(),
+                    self->m_render->IconRenameCaretFromX((float)GET_X_LPARAM(lp)));
+                self->m_cursorVisible = true;
+                self->Redraw();
+            }
+            return 0;
+        }
         // Belt and suspenders alongside WM_SETCURSOR: mouse moves are routed
         // straight to this window, so setting the shape here works even if the
         // desktop list parent swallows WM_SETCURSOR. lParam is client coords.
@@ -3062,6 +3302,14 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONUP: {
         if (!self) return 0;
+        if (self->m_iconRenameSelecting) {
+            self->m_iconRenameCaret = (std::min)(self->m_iconRenameBuf.size(),
+                self->m_render->IconRenameCaretFromX((float)GET_X_LPARAM(lp)));
+            self->m_iconRenameSelecting = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            self->Redraw();
+            return 0;
+        }
         if (self->m_scrollbarDrag) {
             self->m_scrollbarDrag = false;
             ReleaseCapture();
@@ -3115,6 +3363,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // state already cleared — no double settle.)
         if (self) {
             self->m_scrollbarDrag = false;
+            self->m_iconRenameSelecting = false;
             if (self->m_chevronDown) {   // press disarmed without a release
                 self->m_chevronDown = false;
                 self->Redraw();
@@ -3151,6 +3400,12 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!self) return 0;
         int mx = GET_X_LPARAM(lp);
         int my = GET_Y_LPARAM(lp);
+        if (self->m_renameIcon >= 0 && self->m_render->HitTestIconRename((float)mx, (float)my)) {
+            self->m_iconRenameAnchor = 0;
+            self->m_iconRenameCaret = self->m_iconRenameBuf.size();
+            self->Redraw();
+            return 0;
+        }
         if (my < (int)self->m_render->Appearance().titleH) {
             // Ignore the collapse-arrow box so it doesn't trigger a rename
             int arrowL = (int)(self->m_render->Width() - self->m_render->Appearance().titleH);
@@ -3168,10 +3423,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (self->IsMapped() && my < (int)self->ContentTop()) return 0;
         // Double-click on an icon → open it
         int hit = self->HitTestIcon(mx, my);
-        if (hit >= 0) {
-            ShellExecuteW(hwnd, L"open", self->m_icons[hit].path.c_str(),
-                          nullptr, nullptr, SW_SHOW);
-        }
+        if (hit >= 0) self->OpenIcon(self->m_icons[hit].path);
         return 0;
     }
     case WM_RBUTTONUP: {
@@ -3238,11 +3490,13 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             };
             int selCount = (int)self->m_selectedPaths.size();
             bool invoked = false, removeChosen = false, renameChosen = false,
-                 deleteChosen = false;
+                 deleteChosen = false, openChosen = false;
             if (RunShellContextMenu(hwnd, shellPath, shellName, selCount,
                                     self->IsMapped(), pt,
-                                    invoked, removeChosen, renameChosen, deleteChosen)) {
-                if (renameChosen) {
+                                    invoked, removeChosen, renameChosen, deleteChosen, openChosen)) {
+                if (openChosen) {
+                    self->OpenIcon(shellPath);
+                } else if (renameChosen) {
                     // Rename right here in the fence instead of letting the
                     // shell rename the desktop/Explorer copy.
                     int idx = indexOfPath(shellPath);
@@ -3281,6 +3535,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // Fence-level menu (background, or fallback when the shell menu fails)
         HMENU menu = CreatePopupMenu();
         if (iconHit >= 0 && self) {
+            if (!self->IsMapped()) AppendMenuW(menu, MF_STRING, 18, L"Ouvrir");
             int selCount = (int)self->m_selectedPaths.size();
             std::wstring rm = selCount > 1
                 ? L"Retirer " + std::to_wstring(selCount) + L" éléments"
@@ -3436,6 +3691,7 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 break;
             }
             case 4: SettingsPanel::Run(self); break;
+            case 18: self->OpenIcon(clickedPath); break;
             case 17:
                 if (s_owner)
                     PostMessage(s_owner, WM_FENCE_NEW, (WPARAM)hwnd, 0);
@@ -3577,13 +3833,9 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             self->m_cursorVisible = true;
             self->Redraw();
         } else if (self && self->m_renameIcon >= 0 && wp >= 32) {
-            if (self->m_iconRenamePristine) {
-                self->m_iconRenameBuf.clear();
-                self->m_iconRenameCaret = 0;
-                self->m_iconRenamePristine = false;
-            }
-            self->m_iconRenameBuf.insert(self->m_iconRenameCaret, 1, (wchar_t)wp);
-            self->m_iconRenameCaret++;
+            const wchar_t ch = (wchar_t)wp;
+            self->ReplaceIconRenameSelection(std::wstring_view(&ch, 1));
+            self->m_cursorVisible = true;
             self->Redraw();
         } else if (self && self->m_searchFocused) {
             if (wp == 0x08) {   // backspace
@@ -3654,38 +3906,44 @@ LRESULT CALLBACK FenceWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (self && self->m_renameIcon >= 0) {
             auto& buf = self->m_iconRenameBuf;
             auto& caret = self->m_iconRenameCaret;
-            // Explorer's rename-box editing: the initial select-all consumes
-            // the first typed/backspaced input; Left/Right/Home/End only
-            // collapse it to an edge of the selection.
+            auto& anchor = self->m_iconRenameAnchor;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (wp == VK_RETURN) {
                 self->ExitIconRename(true);
+                return 0;
             } else if (wp == VK_ESCAPE) {
                 self->ExitIconRename(false);
-            } else if (wp == VK_BACK) {
-                if (self->m_iconRenamePristine) {
-                    buf.clear(); caret = 0; self->m_iconRenamePristine = false;
-                } else if (caret > 0) { buf.erase(caret - 1, 1); caret--; }
-                self->Redraw();
-            } else if (wp == VK_DELETE) {
-                if (self->m_iconRenamePristine) {
-                    buf.clear(); caret = 0; self->m_iconRenamePristine = false;
-                } else if (caret < buf.size()) buf.erase(caret, 1);
-                self->Redraw();
-            } else if (wp == VK_LEFT) {
-                if (self->m_iconRenamePristine) { self->m_iconRenamePristine = false; caret = 0; }
-                else if (caret > 0) caret--;
-                self->Redraw();
-            } else if (wp == VK_RIGHT) {
-                if (self->m_iconRenamePristine) { self->m_iconRenamePristine = false; caret = buf.size(); }
-                else if (caret < buf.size()) caret++;
-                self->Redraw();
-            } else if (wp == VK_HOME) {
-                self->m_iconRenamePristine = false; caret = 0;
-                self->Redraw();
-            } else if (wp == VK_END) {
-                self->m_iconRenamePristine = false; caret = buf.size();
-                self->Redraw();
+                return 0;
+            } else if (ctrl && wp == 'A') {
+                anchor = 0;
+                caret = buf.size();
+            } else if (ctrl && (wp == 'C' || wp == 'X')) {
+                const size_t start = (std::min)(caret, anchor);
+                const size_t length = (std::max)(caret, anchor) - start;
+                if (length && CopyRenameText(hwnd, std::wstring_view(buf).substr(start, length)) && wp == 'X')
+                    self->ReplaceIconRenameSelection({});
+            } else if (ctrl && wp == 'V') {
+                std::wstring pasted = PasteRenameText(hwnd);
+                if (!pasted.empty()) self->ReplaceIconRenameSelection(pasted);
+            } else if (wp == VK_BACK || wp == VK_DELETE) {
+                if (anchor == caret) anchor = StepRenameCaret(buf, caret, wp == VK_DELETE);
+                self->ReplaceIconRenameSelection({});
+            } else if (wp == VK_LEFT || wp == VK_RIGHT) {
+                const bool right = wp == VK_RIGHT;
+                if (!shift && anchor != caret)
+                    caret = right ? (std::max)(caret, anchor) : (std::min)(caret, anchor);
+                else
+                    caret = StepRenameCaret(buf, caret, right);
+                if (!shift) anchor = caret;
+            } else if (wp == VK_HOME || wp == VK_END) {
+                caret = wp == VK_HOME ? 0 : buf.size();
+                if (!shift) anchor = caret;
+            } else {
+                return 0;
             }
+            self->m_cursorVisible = true;
+            self->Redraw();
         } else if (self && self->m_searchFocused) {
             if (wp == VK_ESCAPE) { self->ClearSearch(); }
         } else if (self && wp == VK_F2) {

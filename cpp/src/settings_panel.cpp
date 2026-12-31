@@ -478,7 +478,7 @@ void SettingsPanel::DrawPanel() {
     // Values are physical pixels: convert with the real DPI (m_s), not the
     // possibly shrunk layout scale (m_ls).
     int sizeVal = (int)(app.fontSize / m_s + 0.5f);
-    int opVal = (int)(app.bg[3] * 100 + 0.5f);
+    int opVal = app.OpacityPercent();
 
     auto drawSlider = [&](const RECT& rc, float t01) {
         float cy = (rc.top + rc.bottom) / 2.0f;
@@ -497,7 +497,8 @@ void SettingsPanel::DrawPanel() {
 
     drawLabel(L"Opacité", m_opLblY);
     drawValueR(std::to_wstring(opVal) + L"%", m_opLblY);
-    drawSlider(m_opSlider, (opVal - 30) / (float)(100 - 30));
+    drawSlider(m_opSlider, (opVal - FenceAppearance::kMinOpacityPercent) /
+        static_cast<float>(FenceAppearance::kMaxOpacityPercent - FenceAppearance::kMinOpacityPercent));
 
     // ── Color swatches ──
     int panelSel = -1, titleSel = -1;
@@ -670,12 +671,8 @@ void SettingsPanel::SetSizeValue(int v) {
 }
 
 void SettingsPanel::SetOpacityValue(int v) {
-    v = clampi(v, 30, 100);
     auto& app = m_fence->GetRender().Appearance();
-    int cur = (int)(app.bg[3] * 100 + 0.5f);
-    if (v != cur) {
-        app.bg[3] = v / 100.0f;
-        app.title[3] = (std::min)(1.0f, v / 100.0f + 0.10f);
+    if (app.SetOpacityPercent(v)) {
         ApplyToFence();
         Repaint();
     }
@@ -690,7 +687,9 @@ void SettingsPanel::SetSizeFromX(int mx) {
 void SettingsPanel::SetOpacityFromX(int mx) {
     float x0 = m_opSlider.left + 9 * m_s, x1 = m_opSlider.right - 9 * m_s;
     float t = x1 > x0 ? ((float)mx - x0) / (x1 - x0) : 0;
-    SetOpacityValue(30 + (int)(clampf(t, 0, 1) * (100 - 30) + 0.5f));
+    constexpr int min = FenceAppearance::kMinOpacityPercent;
+    constexpr int range = FenceAppearance::kMaxOpacityPercent - min;
+    SetOpacityValue(min + static_cast<int>(clampf(t, 0, 1) * range + 0.5f));
 }
 
 void SettingsPanel::AdjustTitleH(float deltaDesign) {
@@ -875,7 +874,7 @@ void SettingsPanel::OnMouseWheel(int delta, int sx, int sy) {
         SetSizeValue((int)(app.fontSize / m_s + 0.5f) + (delta > 0 ? 1 : -1));
     } else if (PtInRect(&m_opSlider, p)) {
         auto& app = m_fence->GetRender().Appearance();
-        SetOpacityValue((int)(app.bg[3] * 100 + 0.5f) + (delta > 0 ? 1 : -1));
+        SetOpacityValue(app.OpacityPercent() + (delta > 0 ? 1 : -1));
     }
 }
 

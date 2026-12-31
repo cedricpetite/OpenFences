@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <algorithm>
@@ -93,7 +94,7 @@ public:
     // Vrai pendant un drag, un déplacement, un redimensionnement ou un rectangle
     // de sélection : les mutations indexées doivent alors être différées.
     bool HasActiveGesture() const {
-        return m_dragIcon >= 0 || m_moving || m_resizeMask || m_marquee;
+        return m_dragIcon >= 0 || m_moving || m_resizeMask || m_marquee || m_iconRenameSelecting;
     }
 
     void EnterRename();
@@ -271,6 +272,8 @@ private:
     void NavigateIcons(int vk, bool extend);
     void ScrollIconIntoView(int idx);  // list mode only
     void OpenSelection();
+    void OpenIcon(std::wstring path);
+    bool ReplaceIconSource(const std::wstring& oldPath, const std::wstring& newPath);
 
     // Marquee (left-drag rubber band) multi-select, desktop style: the band
     // selects every icon whose cell it touches, live while it sweeps. Ctrl
@@ -307,8 +310,9 @@ private:
     std::wstring m_iconRenameBuf;     // base name (extension kept separately)
     std::wstring m_iconRenameExt;
     size_t m_iconRenameCaret = 0;     // insertion point inside m_iconRenameBuf
-    bool m_iconRenamePristine = false; // buffer not edited yet → first input
-                                       // replaces it (Explorer select-all)
+    size_t m_iconRenameAnchor = 0;
+    bool m_iconRenameSelecting = false;
+    void ReplaceIconRenameSelection(std::wstring_view replacement);
     bool m_cursorVisible = false;
     UINT_PTR m_cursorTimer = 0;
 

@@ -6,8 +6,17 @@ le numéro de version affiché est celui de `cpp/src/version.h`.
 
 ## [Non publié]
 
+### Ajouté
+
+- **Opacité globale** : le menu de notification fixe la même opacité dans
+  les paramètres d’apparence de toutes les zones, de 20 à 100 %.
+- **Source introuvable** : une entrée d’une zone normale peut être reliée à
+  un autre raccourci ou programme en gardant son libellé et sa position.
+
 ### Corrigé
 
+- **Renommage des entrées** : placement du curseur à la souris en grille et
+  en liste, sélection du texte et raccourcis du presse-papiers Windows.
 - **Reconstruction des zones** : la hauteur dépliée est préservée, les anciens
   HWND recyclés ne détruisent plus les nouvelles zones et un échec de création
   conserve l’état précédent au lieu d’insérer une zone invalide.

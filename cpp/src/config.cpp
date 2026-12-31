@@ -203,7 +203,7 @@ json SaveFence(FenceWindow& f) {
     return jf;
 }
 
-void LoadFence(const json& jf) {
+void LoadFence(const json& jf, int legacyOpacity) {
     if (!jf.is_object()) {
         // Preserve malformed entries verbatim instead of silently dropping
         // them on the next save; valid sibling fences can still be loaded.
@@ -239,6 +239,8 @@ void LoadFence(const json& jf) {
     FenceAppearance& app = f->GetRender().Appearance();
     GetColor4(jf, "bg", app.bg);
     GetColor4(jf, "titleColor", app.title);
+    if (legacyOpacity < FenceAppearance::kMaxOpacityPercent)
+        app.SetOpacityPercent(legacyOpacity);
     GetColor4(jf, "borderColor", app.border);
     GetColor4(jf, "sepColor", app.sep);
     GetColor4(jf, "textColor", app.text);
@@ -381,9 +383,18 @@ bool LoadApp() {
     json j = json::parse(txt.begin(), txt.end(), nullptr, false);
     if (j.is_discarded() || !HasValidConfigShape(j)) return false;
 
+    // L'ancien multiplicateur à 100 % ne changeait aucune zone. Une autre
+    // valeur est reprise comme opacité commune, puis enregistrée par zone.
+    const auto opacity = j.find("fenceOpacityPercent");
+    const int legacyOpacity = opacity != j.end() && opacity->is_number_integer()
+        ? static_cast<int>(std::clamp(opacity->get<double>(),
+                                     static_cast<double>(FenceAppearance::kMinOpacityPercent),
+                                     static_cast<double>(FenceAppearance::kMaxOpacityPercent)))
+        : FenceAppearance::kMaxOpacityPercent;
+
     for (const auto& jf : j["fences"]) {
         size_t before = g_fences.size();
-        try { LoadFence(jf); }
+        try { LoadFence(jf, legacyOpacity); }
         catch (const json::exception&) {
             // A malformed entry must survive the next save: keep its raw
             // JSON unless LoadFence already parked it as an orphan.
@@ -401,6 +412,7 @@ bool LoadApp() {
     g_appliedTheme = std::clamp(g_appliedTheme, 0, 1);
     if (g_allHidden)
         for (auto& f : g_fences) f->Hide();
+    if (legacyOpacity < FenceAppearance::kMaxOpacityPercent) MarkDirty();
     return true;
 }
 
